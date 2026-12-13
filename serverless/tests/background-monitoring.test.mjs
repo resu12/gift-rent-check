@@ -150,6 +150,18 @@ test('background worker refreshes gifts, then bounded history, then evaluates an
   assert.ok(f.events.every(event => event.records.length === 0 && event.raw_body === null));
 });
 
+test('pending rule evidence releases the claim and resumes the same cycle without repeating history',async()=>{
+  const f=fixture();await f.until('evaluate');
+  const run=f.state().background_monitoring.run.id,original=f.dependencies.rules.evaluate;
+  f.dependencies.rules.evaluate=async context=>({wallet:context.scope.wallet,rule_evaluation_pending:true});
+  assert.equal((await f.tick()).state,'running');
+  const pending=f.state().background_monitoring;assert.equal(pending.run.id,run);assert.equal(pending.run.stage,'evaluate');
+  assert.equal(pending.run.lease,null);assert.equal(pending.run.intent,null);assert.equal(pending.last_success_at,null);
+  const calls=f.calls.filter(value=>value.startsWith('history.')).length;
+  f.dependencies.rules.evaluate=original;f.advance();assert.equal((await f.tick()).state,'complete');
+  assert.equal(f.calls.filter(value=>value.startsWith('history.')).length,calls);
+});
+
 test('cloud analytics refresh is a separate guarded stage before evaluation and cache preparation', async () => {
   const f = fixture(); let calls = 0;
   f.dependencies.analytics = {version: 1, refresh: async context => {
@@ -1521,10 +1533,36 @@ async function preparedJobFixture(storageVersion){
 test('worker validates versioned storage10 and legacy phase proofs without changing monitoring state',async()=>{
  for(const version of [undefined,6,7,8,9,10]){const {f}=await preparedJobFixture(version),before=f.state(),revision=f.revision(),calls=f.calls.length,result=await createBackgroundMonitoringWorker(f.dependencies).preparationTick({runner_id:OTHER},true);assert.equal(result.state,'prepared');assert.deepEqual(f.state(),before);assert.equal(f.revision(),revision);assert.equal(f.calls.length,calls);}
 });
+test('worker accepts a prior catch-up checkpoint with its original dates and requires new publication and confirmation',async()=>{
+ const {f,value}=await preparedJobFixture(10),proof=value.preparation_evidence,completed=Date.parse(f.state().background_monitoring.last_finished_at),
+   resume={cycle_id:'d'.repeat(64)+':1',at:new Date(completed+100).toISOString(),step:2};
+ proof.resumed_from=resume;
+ proof.phases.initialize.at=new Date(completed-1000).toISOString();
+ proof.phases.ingest.at=new Date(completed-500).toISOString();
+ const worker=createBackgroundMonitoringWorker(f.dependencies);
+ assert.deepEqual((await worker.preparationTick({runner_id:OTHER},true)).preparation_evidence.resumed_from,resume);
+ proof.resumed_from={...resume,step:proof.phases.publication.step};
+ await assert.rejects(worker.preparationTick({runner_id:OTHER},true),error=>error.code==='BACKGROUND_PREWARM_PROGRESS_INVALID');
+});
 test('worker rejects relabeled, unknown and unordered versioned preparation evidence',async()=>{
  for(const change of [value=>{value.preparation_evidence.storage_version=9;},value=>{value.preparation_evidence.storage_version=11;},value=>{delete value.preparation_evidence.storage_version;},value=>{value.preparation_evidence.phases.unknown={at:value.confirmed_at,step:1,actor:'automatic'};},value=>{for(const point of Object.values(value.preparation_evidence.phases))point.at=value.confirmed_at;value.preparation_evidence.phases.owned.step=1;}]){
   const {f,value}=await preparedJobFixture(10),before=f.state();change(value);await assert.rejects(createBackgroundMonitoringWorker(f.dependencies).preparationTick({runner_id:OTHER},true),error=>['BACKGROUND_PREWARM_CONFIRMATION_FAILED','BACKGROUND_PREWARM_PROGRESS_INVALID'].includes(error.code));assert.deepEqual(f.state(),before);
  }
+});
+
+test('worker verifies only the current-cycle phases after reusing a prior preparation checkpoint',async()=>{
+  for(const mode of ['unchanged','owned_delta','history_repeat','history_index']){
+    const {f,value}=await preparedJobFixture(10),before=f.state(),proof=value.preparation_evidence,
+      phases=[...(mode.startsWith('history_')?['history-delta']:[]),...(mode==='unchanged'?[]:['owned']),'reduce','publish','publication','confirmation'];
+    proof.phases=Object.fromEntries(phases.map(phase=>[phase,proof.phases[phase==='history-delta'?'ingest':phase]]));
+    proof.reused_inputs={mode,cycle_id:'d'.repeat(64)+':1',confirmed_at:new Date(Date.parse(before.background_monitoring.last_finished_at)-1000).toISOString(),through:100};
+    value.processed=mode.startsWith('history_')?2:0;value.owned_processed=mode==='unchanged'?0:4;
+    const worker=createBackgroundMonitoringWorker(f.dependencies);
+    assert.equal((await worker.preparationTick({runner_id:OTHER},true)).state,'prepared');
+    proof.reused_inputs.confirmed_at=value.confirmed_at;
+    await assert.rejects(worker.preparationTick({runner_id:OTHER},true),{code:'BACKGROUND_PREWARM_CONFIRMATION_FAILED'});
+    assert.deepEqual(f.state(),before);
+  }
 });
 
 test('driver reconciles a lost committed history response and completes without replaying history or requesting a wallet',async()=>{

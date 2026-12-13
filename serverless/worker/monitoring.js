@@ -1,15 +1,11 @@
+import {PREPARATION_PHASES,preparationPhaseOrder,preparationResume} from './preparation-evidence.js';
+export {PREPARATION_PHASES,preparationPhaseOrder,preparationResume} from './preparation-evidence.js';
+
 // Portable orchestration only. The hosting bridge supplies owner authorization,
 // provider budgets and a guard that checks this checkpoint before every write
 // and provider request. This worker has no transaction or notification API.
-// One versioned transport contract is shared by the bridge worker and driver.
-// Only fixed labels, opaque operation IDs and bounded numeric costs may pass.
 export const PREPARATION_SUBSTAGES=Object.freeze(['source_check','job_claim','context_restore','source_scan','context_encode','artifact_write','artifact_read',
   'owned_restore','owned_scan','owned_encode','group_reduce','tree_build','tree_reduce','cache_publish','cache_confirm','job_checkpoint','derived_retirement']);
-export const PREPARATION_PHASES=Object.freeze(['initialize','ingest','context-ready','owned','price-input','price-groups','count-input','count-groups','trees','cleanup','reduce','publish','publication','confirmation','ready']);
-const LEGACY_PREPARATION_ORDER=Object.freeze(PREPARATION_PHASES.slice(0,-1)),COMPACT_PREPARATION_ORDER=Object.freeze(['initialize','ingest','context-ready','count-input','count-groups','price-input','price-groups','trees','cleanup','owned','reduce','publish','publication','confirmation']);
-export function preparationPhaseOrder(storageVersion){
-  return storageVersion===10?COMPACT_PREPARATION_ORDER:storageVersion===undefined||[6,7,8,9].includes(storageVersion)?LEGACY_PREPARATION_ORDER:null;
-}
 export function readPreparationTelemetry(value) {
   const plain=item=>item!==null&&typeof item==='object'&&!Array.isArray(item),number=item=>Number.isSafeInteger(item)&&item>=0&&item<=1099511627776,
     exact=(item,keys)=>Object.keys(item).sort().join(',')===[...keys].sort().join(',');
@@ -305,16 +301,20 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
       ||canonical(current.run.scope)!==canonical(ledger.run.scope))throw new BackgroundMonitoringError('BACKGROUND_SCOPE_CHANGED');
     if(result?.version!==1||!['pending','prepared','failed','unsupported','idle'].includes(result.state))throw new BackgroundMonitoringError('BACKGROUND_PREWARM_PROGRESS_INVALID');
     if(result.generation!==undefined&&(!/^[a-f0-9]{64}$/.test(result.generation)||!count(result.step)||!count(result.processed)
-      ||result.processed>1048576||!count(result.owned_processed)||result.owned_processed>1048576
+      ||!count(result.owned_processed)
       ||typeof result.phase!=='string'||result.phase.length>40))throw new BackgroundMonitoringError('BACKGROUND_PREWARM_PROGRESS_INVALID');
     if(result.state==='prepared'&&(result.phase!=='ready'||!millis(time(result.confirmed_at))
       ||time(result.confirmed_at)>await now()||time(result.confirmed_at)<time(ledger.last_finished_at)))throw new BackgroundMonitoringError('BACKGROUND_PREWARM_CONFIRMATION_FAILED');
     if(result.state==='prepared'){
-      const proof=result.preparation_evidence,phases=preparationPhaseOrder(proof?.storage_version);
+      const proof=result.preparation_evidence,reused=proof?.reused_inputs,phases=preparationPhaseOrder(proof?.storage_version,reused,ledger.run.id),
+        completedAt=time(ledger.last_finished_at),resume=proof?.resumed_from===undefined?null:preparationResume(proof,result,completedAt);
       if(proof?.version!==1||typeof proof.automatic!=='boolean'||proof.phase_evidence_complete!==true||proof.job_generation!==result.generation||proof.cycle_id!==ledger.run.id
-        ||proof.confirmed_at!==result.confirmed_at||!phases||!object(proof.phases)||Object.keys(proof.phases).sort().join(',')!==[...phases].sort().join(','))throw new BackgroundMonitoringError('BACKGROUND_PREWARM_CONFIRMATION_FAILED');
-      let previous=time(ledger.last_finished_at),previousStep=0;for(const phase of phases){const point=time(proof.phases?.[phase]?.at),step=proof.phases[phase]?.step;
+        ||proof.confirmed_at!==result.confirmed_at||proof.resumed_from!==undefined&&!resume||!phases||!object(proof.phases)||Object.keys(proof.phases).sort().join(',')!==[...phases].sort().join(',')
+        ||reused&&((reused.mode.startsWith('history_')?result.processed<1:result.processed!==0)
+          ||reused.mode==='unchanged'&&result.owned_processed!==0||time(reused.confirmed_at)>time(ledger.last_finished_at)))throw new BackgroundMonitoringError('BACKGROUND_PREWARM_CONFIRMATION_FAILED');
+      let previous=resume?0:completedAt,previousStep=0;for(const phase of phases){const point=time(proof.phases?.[phase]?.at),step=proof.phases[phase]?.step;
         if(!millis(point)||point<previous||point>time(result.confirmed_at)||!['automatic','foreground'].includes(proof.phases[phase].actor)
+          ||resume&&(step<=resume.step?point>time(resume.at)||['publication','confirmation'].includes(phase):point<time(resume.at))
           ||!count(step)||step<1||step<previousStep||step>result.step||proof.automatic&&proof.phases[phase].actor!=='automatic')throw new BackgroundMonitoringError('BACKGROUND_PREWARM_PROGRESS_INVALID');previous=point;previousStep=step;}
     }
     const telemetry=result.telemetry===undefined?undefined:readPreparationTelemetry(result.telemetry);
@@ -825,14 +825,12 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
         }
       }
       if (claim.stage === 'evaluate') {
-        // The driver can keep doing bounded history/analytics work without
-        // reserving the entire worst-case cache pipeline on every tick. Hand
-        // off BEFORE evaluation commits completion if that pipeline no longer
-        // fits. The next scheduled runner retains the same cycle and cursors.
+        // Leave dashboard time in the completing invocation.
         if (defer_completion && continuation(claim)) return reply(await yieldRun(claim), await now());
         const prepared = await intent(claim, 'evaluate');
         if (prepared.stopped) return reply(prepared.stopped, await now());
         claim = prepared.run; result = await rules.evaluate(context(claim));
+        if(result?.rule_evaluation_pending===true&&result.wallet===claim.scope.wallet)return reply(await release(claim),await now());
         if (!object(result) || !Array.isArray(result.proposals) || result.wallet !== claim.scope.wallet) throw new BackgroundMonitoringError('BACKGROUND_RULES_INVALID');
         const row = await update(claim, (ledger, at) => {
           ledger.run.proposals = result.proposals.length;

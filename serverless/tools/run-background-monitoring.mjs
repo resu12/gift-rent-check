@@ -8,7 +8,7 @@ import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {adminModuleSources} from './admin-module-sources.mjs';
 import {requireId,validateAuthenticatedDestination,validateServerlessEnvironment} from './destination.mjs';
-import {readPreparationTelemetry,PREPARATION_SUBSTAGES,preparationPhaseOrder} from '../worker/monitoring.js';
+import {readPreparationTelemetry,PREPARATION_SUBSTAGES,PREPARATION_PHASES,preparationPhaseOrder,preparationResume} from '../worker/monitoring.js';
 
 export const MONITORING_ENDPOINT='endpoints/backgroundMonitoringTick';
 export const RUNNER_LIMITS=Object.freeze({duration_ms:20*60*1000,steps:200,request_ms:90000,source_bytes:8*1024*1024,response_bytes:1024*1024,sleep_ms:60000,source_retries:2,recoveries:3,prewarm_ms:30000,prewarm_confirm_ms:15000,prewarm_basis_requests:12,prewarm_owned_requests:8,analytics_handoff_ms:1000});
@@ -241,6 +241,7 @@ export function monitoringSummary(value) {
 
 export function loadMonitoringSources() {
   return {coreSource:readFileSync(new URL('../worker/monitoring.js',import.meta.url),'utf8'),
+    evidenceSource:readFileSync(new URL('../worker/preparation-evidence.js',import.meta.url),'utf8'),
     entrypointSource:readFileSync(new URL('../worker/entrypoint.js',import.meta.url),'utf8')};
 }
 
@@ -291,8 +292,9 @@ export async function runBackgroundMonitoring({api,enabled=false,check=false,ret
   const basisRequests=canContinue?cap.prewarm_basis_requests:1,ownedRequests=canOwned?(canOwnedContinue?cap.prewarm_owned_requests:1):0,
     prewarmReserve=canJob?cap.prewarm_ms+cap.prewarm_confirm_ms:cap.prewarm_ms*(canSplit?basisRequests+1+ownedRequests+(canContext?1:0):1)+(canConfirm?cap.prewarm_confirm_ms:0),
     prewarmOperations=canJob?2:canSplit?basisRequests+2+ownedRequests+(canContext?1:0):canConfirm?2:1;
-  const {coreSource,entrypointSource}=loadSources();
-  const sources=adminModuleSources(deployed.canonical_modules,{'lib/background-monitoring':coreSource},MONITORING_ENDPOINT,entrypointSource);
+  const {coreSource,evidenceSource,entrypointSource}=loadSources();
+  const sources=adminModuleSources(deployed.canonical_modules,{'lib/background-monitoring':coreSource,
+    ...(evidenceSource===undefined?{}:{'lib/preparation-evidence':evidenceSource})},MONITORING_ENDPOINT,entrypointSource);
   if(check){const result={state:'ready',modules:Object.keys(sources).length};emit(result);return result;}
   const runner=random();if(typeof runner!=='string'||!/^[0-9a-f]{64}$/.test(runner))fail();
   // A manual portfolio check is an independent saved intent, not a new price
@@ -382,7 +384,7 @@ export async function runBackgroundMonitoring({api,enabled=false,check=false,ret
     if(!['running','waiting','busy'].includes(summary.state)||summary.state==='busy'&&!summary.retry_at) {
       if(canJob&&summary.state==='complete'){
         let previous=null,confirm=false,supported=true;
-        const phases=new Set(['initialize','ingest','context-ready','owned','price-input','price-groups','count-input','count-groups','trees','cleanup','reduce','publish','publication','confirmation','ready']);
+        const phases=new Set(PREPARATION_PHASES);
         for(let request=step+1;request<cap.steps&&remaining()>=(confirm?cap.prewarm_confirm_ms:cap.prewarm_ms);request++){
           let value;
           try{
@@ -394,8 +396,8 @@ export async function runBackgroundMonitoring({api,enabled=false,check=false,ret
             if(value.state==='unsupported'){supported=false;break;}
             if(value.generation!==undefined){
               if(typeof value.generation!=='string'||!/^[a-f0-9]{64}$/.test(value.generation)||!phases.has(value.phase)
-                ||!Number.isSafeInteger(value.step)||value.step<0||!Number.isSafeInteger(value.processed)||value.processed<0||value.processed>1048576
-                ||!Number.isSafeInteger(value.owned_processed)||value.owned_processed<0||value.owned_processed>1048576
+                ||!Number.isSafeInteger(value.step)||value.step<0||!Number.isSafeInteger(value.processed)||value.processed<0
+                ||!Number.isSafeInteger(value.owned_processed)||value.owned_processed<0
                 ||typeof value.run_id!=='string'||!/^[a-f0-9]{64}:\d+$/.test(value.run_id))fail('invalid_result','prewarm');
               if(previous?.generation===value.generation&&(previous.run_id!==value.run_id||value.step<previous.step
                 ||value.processed<previous.processed||value.owned_processed<previous.owned_processed))fail('invalid_result','prewarm');
@@ -404,21 +406,28 @@ export async function runBackgroundMonitoring({api,enabled=false,check=false,ret
             if(value.state==='prepared'&&(value.phase!=='ready'||!date(value.confirmed_at)||!value.generation))fail('invalid_result','prewarm');
             let proof;
             if(value.state==='prepared'){
-              const candidate=value.preparation_evidence,expected=preparationPhaseOrder(candidate?.storage_version);
+              const candidate=value.preparation_evidence,reused=candidate?.reused_inputs,expected=preparationPhaseOrder(candidate?.storage_version,reused,value.run_id),
+                resume=candidate?.resumed_from===undefined?null:preparationResume(candidate,value);
               if(candidate?.version!==1||typeof candidate.automatic!=='boolean'||candidate.phase_evidence_complete!==true||candidate.job_generation!==value.generation
-                ||candidate.cycle_id!==value.run_id||candidate.confirmed_at!==value.confirmed_at||!expected||!object(candidate.phases)
-                ||Object.keys(candidate.phases).sort().join(',')!==[...expected].sort().join(','))fail('invalid_result','prewarm');
+                ||candidate.cycle_id!==value.run_id||candidate.confirmed_at!==value.confirmed_at||candidate.resumed_from!==undefined&&!resume||!expected||!object(candidate.phases)
+                ||Object.keys(candidate.phases).sort().join(',')!==[...expected].sort().join(',')
+                ||reused&&((reused.mode.startsWith('history_')?value.processed<1:value.processed!==0)
+                  ||reused.mode==='unchanged'&&value.owned_processed!==0))fail('invalid_result','prewarm');
               const points={};let previous=0,previousStep=0;for(const phase of expected){const point=candidate.phases[phase];
                 if(!object(point)||!date(point.at)||Date.parse(point.at)<previous||Date.parse(point.at)>Date.parse(value.confirmed_at)
+                  ||reused&&Date.parse(point.at)<Date.parse(reused.confirmed_at)
+                  ||resume&&(point.step<=resume.step?Date.parse(point.at)>Date.parse(resume.at)||['publication','confirmation'].includes(phase):Date.parse(point.at)<Date.parse(resume.at))
                   ||!Number.isSafeInteger(point.step)||point.step<1||point.step<previousStep||point.step>value.step||!['automatic','foreground'].includes(point.actor)
                   ||candidate.automatic&&point.actor!=='automatic')fail('invalid_result','prewarm');
                 previous=Date.parse(point.at);previousStep=point.step;points[phase]={at:point.at,step:point.step,actor:point.actor};}
-              proof={version:1,...(candidate.storage_version===undefined?{}:{storage_version:candidate.storage_version}),job_generation:candidate.job_generation,cycle_id:candidate.cycle_id,confirmed_at:candidate.confirmed_at,automatic:candidate.automatic,phase_evidence_complete:true,phases:points};
+              proof={version:1,...(candidate.storage_version===undefined?{}:{storage_version:candidate.storage_version}),job_generation:candidate.job_generation,cycle_id:candidate.cycle_id,confirmed_at:candidate.confirmed_at,automatic:candidate.automatic,phase_evidence_complete:true,
+                ...(reused?{reused_inputs:reused}:{}),...(resume?{resumed_from:resume}:{}),phases:points};
             }
             const safe={version:1,...Object.fromEntries(['generation','phase','step','processed','owned_processed','run_id','confirmed_at'].filter(key=>value[key]!==undefined).map(key=>[key,value[key]]))};
             const telemetry=value.telemetry===undefined?undefined:readPreparationTelemetry(value.telemetry);
             if(value.telemetry!==undefined&&!telemetry)fail('invalid_result','prewarm');
             if(typeof value.reason==='string'&&/^[A-Za-z_]{1,64}$/.test(value.reason))safe.reason=value.reason;
+            if(typeof value.rebuild_reason==='string'&&/^[a-z_]{1,64}$/.test(value.rebuild_reason))safe.rebuild_reason=value.rebuild_reason;
             if(object(value.diagnostic)&&executionCodes.has(value.diagnostic.code)&&phases.has(value.diagnostic.phase))safe.diagnostic={code:value.diagnostic.code,phase:value.diagnostic.phase,
               ...(value.diagnostic.native_code==='SQLITE_FULL'?{native_code:'SQLITE_FULL'}:{}),
               ...(PREPARATION_SUBSTAGES.includes(value.diagnostic.substage)?{substage:value.diagnostic.substage}:{}),
