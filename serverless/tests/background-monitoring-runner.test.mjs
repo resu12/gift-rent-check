@@ -1140,7 +1140,8 @@ test('actual worker sources fit the administrative closure without reading local
   visit(new URL('../tgcloud/lib/',import.meta.url),'lib');visit(new URL('../tgcloud/endpoints/',import.meta.url),'endpoints');
   Object.assign(modules,{'lib/private-config':'export const ownerTelegramId=42;export const marketappToken="synthetic";',
     'lib/private-refresh-key':'export const marketappRefreshKey="synthetic";','lib/public-release-config':'export const publicReleaseConfig={enabled:false};'});
-  const source=loadMonitoringSources(),bundle=adminModuleSources(modules,{'lib/background-monitoring':source.coreSource},MONITORING_ENDPOINT,source.entrypointSource);
+  const source=loadMonitoringSources(),bundle=adminModuleSources(modules,{'lib/background-monitoring':source.coreSource,
+    'lib/preparation-evidence':source.evidenceSource},MONITORING_ENDPOINT,source.entrypointSource);
   assert.ok(Object.keys(bundle).length<=100);assert.equal(bundle['lib/private-config'],modules['lib/private-config']);assert.ok(bundle[MONITORING_ENDPOINT]);
 });
 
@@ -1430,6 +1431,21 @@ test('versioned preparation rejects unknown formats, wrong orders, missing tags 
   value=>{for(const point of Object.values(value.preparation_evidence.phases))point.at=new Date(start+100).toISOString();value.preparation_evidence.phases.owned.step=1;}];
  for(const change of changes){const ready=jobReady(10);change(ready);const f=jobFixture([{state:'complete'},ready]);assert.equal((await f.run()).dashboard_preparation,'failed');assert.equal(f.output.at(-1).error,'invalid_result');}
 });
+
+test('driver retains cross-cycle reuse evidence and rejects a replay labeled as incremental',async()=>{
+  for(const mode of ['unchanged','owned_delta','history_repeat','history_index']){
+    const ready=jobReady(10),proof=ready.preparation_evidence,
+      phases=[...(mode.startsWith('history_')?['history-delta']:[]),...(mode==='unchanged'?[]:['owned']),'reduce','publish','publication','confirmation'];
+    proof.phases=Object.fromEntries(phases.map(phase=>[phase,proof.phases[phase==='history-delta'?'ingest':phase]]));
+    proof.reused_inputs={mode,cycle_id:'d'.repeat(64)+':1',confirmed_at:new Date(start-1000).toISOString(),through:100};
+    ready.processed=mode.startsWith('history_')?2:0;ready.owned_processed=mode==='unchanged'?0:4;
+    const f=jobFixture([{state:'complete'},ready]);assert.equal((await f.run()).dashboard_preparation,'prepared');
+    assert.deepEqual(f.output.at(-1).preparation_evidence.reused_inputs,proof.reused_inputs);
+    const replay=jobFixture([{state:'complete'},{...ready,processed:mode.startsWith('history_')?0:1}]);assert.equal((await replay.run()).dashboard_preparation,'failed');
+    proof.reused_inputs.cycle_id=ready.run_id;
+    const stale=jobFixture([{state:'complete'},ready]);assert.equal((await stale.run()).dashboard_preparation,'failed');
+  }
+});
 test('resumable jobs continue an older completed cycle under a new scheduled runner without provider retries',async()=>{
   const f=jobFixture([{state:'complete',runner_acknowledged:false},jobResult('ingest',16),jobResult('owned',32),jobResult('confirmation',64),jobReady()]);
   assert.deepEqual(await f.run(),{state:'complete',dashboard_preparation:'prepared'});
@@ -1438,6 +1454,17 @@ test('resumable jobs continue an older completed cycle under a new scheduled run
     {runner_id:runner,preparation_tick_only:true},{runner_id:runner,preparation_confirm_only:true}]);
   assert.equal(f.output.at(-1).preparation_evidence.phase_evidence_complete,true);assert.equal(f.output.at(-1).preparation_evidence.automatic,true);
   assert.equal(f.output.at(-1).preparation_evidence.cycle_id,runner+':'+start);
+});
+test('resumable preparation carries safe cumulative counts above the old position limit',async()=>{
+  const processed=1060925,owned_processed=1060925,ready={...jobReady(10),processed,owned_processed},
+    f=jobFixture([{state:'complete'},jobResult('owned',63,{processed,owned_processed:1048576}),
+      jobResult('confirmation',64,{processed,owned_processed}),ready]);
+  assert.equal((await f.run()).dashboard_preparation,'prepared');
+  assert.equal(f.output.at(-1).preparation_job.owned_processed,owned_processed);
+  for(const counts of [{processed:Number.MAX_SAFE_INTEGER+1},{owned_processed:-1},{owned_processed:1.5}]){
+    const bad=jobFixture([{state:'complete'},{...ready,...counts}]);
+    assert.equal((await bad.run()).dashboard_preparation,'failed');assert.equal(bad.output.at(-1).error,'invalid_result');
+  }
 });
 test('job request exhaustion remains pending and the next invocation resumes the same generation',async()=>{
   const first=jobFixture([{state:'complete'},jobResult('ingest',16),jobResult('owned',32)],{limits:{steps:3}});
