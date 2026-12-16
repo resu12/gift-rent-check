@@ -299,7 +299,8 @@ test('provider guard rejects replaced, expired and terminal worker claims',async
 test('normal ticks and status reads return only fixed application failures, not ambiguous host aborts',async()=>{
   const secret='synthetic-provider-secret',codes=['BACKGROUND_ANALYTICS_INVALID','BACKGROUND_RULES_INVALID',
     'BACKGROUND_STATE_INVALID','BACKGROUND_CONFIGURATION','BACKGROUND_CLOCK_INVALID','BACKGROUND_RUNNER_INVALID',
-    'BACKGROUND_SCOPE_INVALID','BACKGROUND_CONFLICT','BACKGROUND_GIFT_INVALID','BACKGROUND_HISTORY_INVALID',
+    'BACKGROUND_SCOPE_INVALID','BACKGROUND_CONFLICT','BACKGROUND_LEDGER_FULL','BACKGROUND_LEDGER_CAPACITY','BACKGROUND_LEDGER_DISK',
+    'BACKGROUND_GIFT_INVALID','BACKGROUND_HISTORY_INVALID',
     'BACKGROUND_SCOPE_CHANGED','BACKGROUND_ACCESS_DENIED','BACKGROUND_LEASE_LOST','BACKGROUND_RULES_CHANGED'];
   const failures=[...codes.flatMap(code=>[new BackgroundMonitoringError(code),Error(code)].map(error=>[error,code])),
     [Error(secret),'BACKGROUND_OPERATION_FAILED'],[Error('BACKGROUND_SCOPE_CHANGED '+secret),'BACKGROUND_OPERATION_FAILED'],

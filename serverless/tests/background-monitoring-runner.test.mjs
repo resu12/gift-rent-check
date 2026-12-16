@@ -1219,6 +1219,7 @@ test('execution-aborted status reads share the existing recovery, request and ti
 test('fixed normal-operation failures stop without status recovery and reject malformed diagnostic envelopes',async()=>{
   const codes=['BACKGROUND_ANALYTICS_INVALID','BACKGROUND_RULES_INVALID','BACKGROUND_STATE_INVALID','BACKGROUND_CONFIGURATION',
     'BACKGROUND_CLOCK_INVALID','BACKGROUND_RUNNER_INVALID','BACKGROUND_SCOPE_INVALID','BACKGROUND_CONFLICT',
+    'BACKGROUND_LEDGER_FULL','BACKGROUND_LEDGER_CAPACITY','BACKGROUND_LEDGER_DISK',
     'BACKGROUND_GIFT_INVALID','BACKGROUND_HISTORY_INVALID','BACKGROUND_OPERATION_FAILED',
     'BACKGROUND_SCOPE_CHANGED','BACKGROUND_ACCESS_DENIED','BACKGROUND_LEASE_LOST','BACKGROUND_RULES_CHANGED'];
   for(const code of codes)for(const fromStatus of [false,true]) {

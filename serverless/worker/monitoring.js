@@ -328,8 +328,19 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
     const fence = allowScopeChange ? (await captureScope())?.wallet_revision : ledger.run.scope.wallet_revision;
     if (!count(fence)) throw new BackgroundMonitoringError('BACKGROUND_SCOPE_INVALID');
     const state = {...saved.state, background_monitoring: ledger};
-    return repository.append(saved.revision, {key: `background:${saved.revision + 1}:${ledger.run.id}:${ledger.run.claim_generation}`,
-      state, job: null, records: [], raw_body: null, observed_at: iso(at)}, fence);
+    try {
+      return await repository.append(saved.revision, {key: `background:${saved.revision + 1}:${ledger.run.id}:${ledger.run.claim_generation}`,
+        state, job: null, records: [], raw_body: null, observed_at: iso(at)}, fence);
+    } catch (error) {
+      // Only fixed classifications cross the bridge. Never send SQL, parameters or host text.
+      if (error instanceof BackgroundMonitoringError || error?.code === 'BACKGROUND_LEASE_LOST'
+        || /(?:SCOPE|WALLET|CREDENTIAL|ACCOUNT)_CHANGED|BACKGROUND_SCOPE/.test(error?.code ?? '')) throw error;
+      if (error?.code === 'STORAGE_CAPACITY_PAUSED') throw new BackgroundMonitoringError('BACKGROUND_LEDGER_CAPACITY');
+      if (error?.message === 'Private storage is full. Saved data and progress are retained. Storage maintenance is needed before updating.')
+        throw new BackgroundMonitoringError('BACKGROUND_LEDGER_FULL');
+      if (/database or disk is full/i.test(error?.message ?? '')) throw new BackgroundMonitoringError('BACKGROUND_LEDGER_DISK');
+      throw error;
+    }
   }
   async function update(claim, change, {checkScope = true} = {}) {
     for (let n = 0; n < 12; n++) {
@@ -829,8 +840,16 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
         if (defer_completion && continuation(claim)) return reply(await yieldRun(claim), await now());
         const prepared = await intent(claim, 'evaluate');
         if (prepared.stopped) return reply(prepared.stopped, await now());
-        claim = prepared.run; result = await rules.evaluate(context(claim));
-        if(result?.rule_evaluation_pending===true&&result.wallet===claim.scope.wallet)return reply(await release(claim),await now());
+        claim = prepared.run;
+        const evaluationStarted = await now();
+        result = await rules.evaluate(context(claim));
+        if (result?.rule_evaluation_pending === true && result.wallet === claim.scope.wallet) {
+          // Space rule starts across runners. Slow work already counts toward the interval.
+          const row = await release(claim, (ledger, at) => {
+            ledger.run.next_action_at = Math.max(at, evaluationStarted + 10000);
+          });
+          return reply(row, await now(), null, row.run.next_action_at);
+        }
         if (!object(result) || !Array.isArray(result.proposals) || result.wallet !== claim.scope.wallet) throw new BackgroundMonitoringError('BACKGROUND_RULES_INVALID');
         const row = await update(claim, (ledger, at) => {
           ledger.run.proposals = result.proposals.length;
