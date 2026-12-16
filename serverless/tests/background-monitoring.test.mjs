@@ -150,15 +150,32 @@ test('background worker refreshes gifts, then bounded history, then evaluates an
   assert.ok(f.events.every(event => event.records.length === 0 && event.raw_body === null));
 });
 
+test('ledger failures expose only the storage class and never retry an uncertain append', async () => {
+  for (const [failure,code] of [
+    [Object.assign(Error('private'),{code:'STORAGE_CAPACITY_PAUSED'}),'BACKGROUND_LEDGER_CAPACITY'],
+    [Error('Private storage is full. Saved data and progress are retained. Storage maintenance is needed before updating.'),'BACKGROUND_LEDGER_FULL'],
+    [Error('database or disk is full: private'),'BACKGROUND_LEDGER_DISK'],
+  ]) {
+    const f=fixture();let calls=0;
+    f.repository.append=async()=>{calls++;throw failure;};
+    await assert.rejects(f.tick(),e=>e.code===code&&e.message===code);
+    assert.equal(calls,1);
+  }
+});
+
 test('pending rule evidence releases the claim and resumes the same cycle without repeating history',async()=>{
   const f=fixture();await f.until('evaluate');
   const run=f.state().background_monitoring.run.id,original=f.dependencies.rules.evaluate;
   f.dependencies.rules.evaluate=async context=>({wallet:context.scope.wallet,rule_evaluation_pending:true});
-  assert.equal((await f.tick()).state,'running');
+  const started=f.at(),reply=await f.tick();
+  assert.equal(reply.state,'running');
+  assert.equal(Date.parse(reply.retry_at),started+10000);
   const pending=f.state().background_monitoring;assert.equal(pending.run.id,run);assert.equal(pending.run.stage,'evaluate');
   assert.equal(pending.run.lease,null);assert.equal(pending.run.intent,null);assert.equal(pending.last_success_at,null);
   const calls=f.calls.filter(value=>value.startsWith('history.')).length;
-  f.dependencies.rules.evaluate=original;f.advance();assert.equal((await f.tick()).state,'complete');
+  f.dependencies.rules.evaluate=original;
+  f.advance(9999);assert.equal((await f.tick()).state,'waiting');
+  f.advance(1);assert.equal((await f.tick()).state,'complete');
   assert.equal(f.calls.filter(value=>value.startsWith('history.')).length,calls);
 });
 
