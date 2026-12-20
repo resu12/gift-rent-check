@@ -9,6 +9,66 @@ import {runBackgroundMonitoring,MonitoringAdminError,RUNNER_LIMITS} from '../too
 
 const START = Date.parse('2026-10-14T12:00:00Z'), RUNNER = 'a'.repeat(64), OTHER = 'b'.repeat(64);
 const address = n => `0:${n.toString(16).padStart(64, '0')}`, copy = value => structuredClone(value);
+for(const [stage,engine,action] of [['gift_start','gifts','start'],['history_start','history','start'],
+  ['history_poll','history','step'],['analytics','analytics','refresh']]){
+  test('a denied grant before '+stage+' resumes the same operation once',async()=>{
+    const f=fixture({continuations:true});
+    f.dependencies.analytics={version:1,refresh:async()=>({state:'saved',period_days:30,captured_at:new Date(f.at()).toISOString()})};
+    if(stage!=='gift_start')await f.until(stage);
+    const delay=stage==='history_poll'?60000:300000;
+    const service=f.dependencies[engine],original=service[action],until=f.at()+delay;
+    let attempts=0,dispatches=0;
+    service[action]=async(...args)=>{
+      if(++attempts===1)throw Object.assign(Error('contention'),{code:'STORAGE_CAPACITY_PAUSED',storage_retry_at:until});
+      dispatches++;return original(...args);
+    };
+    const before=f.state().background_monitoring?.run;
+    const wait=await f.tick(),run=f.state().background_monitoring.run;
+    assert.equal(wait.state,'waiting');assert.equal(Date.parse(wait.retry_at),until);
+    assert.equal(run.intent,null);assert.equal(run.lease,null);assert.equal(run.stage,stage);
+    assert.equal(run.history_steps,before?.history_steps??0);
+    f.advance(delay-1);assert.equal((await f.tick()).state,'waiting');assert.equal(attempts,1);
+    f.advance(1);const retry=await f.tick(OTHER);
+    assert.equal(retry.state,'running');assert.equal(dispatches,1);
+    assert.equal(f.state().background_monitoring.run.id,run.id);
+  });
+}
+for(const [stage,engine,action,origin] of [['gift_start','gifts','start','source'],['gift_poll','gifts','step','source'],
+  ['history_start','history','start','source'],['history_poll','history','resume','source'],['evaluate','rules','evaluate','rule_claim']]){
+  test('tokenless contention before '+engine+'.'+action+' waits for the grant and resumes the same operation',async()=>{
+    const f=fixture({continuations:true});
+    if(stage!=='gift_start')await f.until(stage);
+    if(action==='resume')f.mutate(s=>{s.job.state='partial';s.job.reason='duration_limit';});
+    const service=f.dependencies[engine],original=service[action],until=f.at()+30000;
+    let attempts=0,dispatches=0;
+    service[action]=async(...args)=>{
+      if(action==='step')Object.assign(args[2],{stage:'ton_start',phase:'append'});
+      if(++attempts===1)throw Object.assign(Error('contention'),{code:'STORAGE_CAPACITY_PAUSED',storage_retry_at:until,storage_retry_stage:origin});
+      dispatches++;return original(...args);
+    };
+    const before=f.state().background_monitoring?.run;
+    const wait=await f.tick(),run=f.state().background_monitoring.run;
+    assert.equal(wait.state,'waiting');assert.equal(Date.parse(wait.retry_at),until);
+    assert.equal(run.intent,null);assert.equal(run.lease,null);assert.equal(run.stage,stage);
+    assert.equal(run.history_resumes,before?.history_resumes??0);
+    f.advance(29999);assert.equal((await f.tick()).state,'waiting');assert.equal(attempts,1);
+    f.advance(1);const retry=await f.tick(OTHER);
+    assert.equal(retry.state,stage==='evaluate'?'complete':'running');assert.equal(dispatches,1);
+    assert.equal(f.state().background_monitoring.run.id,run.id);
+  });
+}
+test('denied source persistence after a dispatch or unclassified rule failure cannot authorize replay',async()=>{
+  for(const [stage,engine,action,origin] of [['gift_poll','gifts','step','source'],['history_poll','history','step','source'],
+    ['evaluate','rules','evaluate',undefined],['evaluate','rules','evaluate','source']]){
+    const f=fixture({continuations:true});await f.until(stage);
+    f.dependencies[engine][action]=async(...args)=>{
+      if(engine==='gifts')Object.assign(args[2],{stage:'ton_start',phase:'append',provider:'ok'});
+      throw Object.assign(Error('ambiguous'),{code:'STORAGE_CAPACITY_PAUSED',storage_retry_at:f.at()+30000,storage_retry_stage:origin});
+    };
+    assert.equal((await f.tick()).state,'failed',stage);
+    assert.equal(f.state().background_monitoring.reason,'request_failed');
+  }
+});
 test('phase-aware reservation reduces scheduled handoffs without skipping history or analytics',async t=>{
  const replay=async enabled=>{
   const f=fixture({continuations:true});let analytics=0,invocations=0;
@@ -160,6 +220,53 @@ test('ledger failures expose only the storage class and never retry an uncertain
     f.repository.append=async()=>{calls++;throw failure;};
     await assert.rejects(f.tick(),e=>e.code===code&&e.message===code);
     assert.equal(calls,1);
+  }
+});
+
+test('a deferred rule catch-up preserves the ordinary cadence and requires a fresh gift cycle',async()=>{
+  const f=fixture({continuations:true});await f.until('evaluate');
+  const first=f.state().background_monitoring,original=f.dependencies.rules.evaluate;
+  f.dependencies.rules.evaluate=async context=>({wallet:context.scope.wallet,rule_evaluation_deferred:true});
+  const reply=await f.tick();
+  assert.equal(reply.state,'partial');assert.equal(reply.runner_acknowledged,true);
+  const end=f.state().background_monitoring;
+  assert.equal(end.reason,'rule_refresh_required');assert.equal(end.run.stage,'done');
+  assert.equal(end.run.lease,null);assert.equal(end.run.intent,null);
+  assert.equal(end.last_success_at,first.last_success_at);assert.equal(end.next_check_at,first.next_check_at);
+  assert.equal((await f.status()).state,'partial');
+  f.dependencies.rules.evaluate=original;
+  f.advance(Date.parse(end.next_check_at)-f.at()-1);
+  await f.tick();assert.equal(f.state().background_monitoring.run.id,first.run.id);
+  f.advance(1);await f.until('evaluate');
+  assert.notEqual(f.state().background_monitoring.run.id,first.run.id);
+  assert.equal(f.calls.filter(v=>v==='gifts.start').length,2);
+  assert.equal((await f.tick()).state,'complete');
+});
+
+test('deferred evaluation cannot also report proposals or claim a different wallet',async()=>{
+  for(const extra of [{wallet:address(45)},{proposals:[]},{rule_evaluation_pending:true}]){
+    const f=fixture();await f.until('evaluate');
+    f.dependencies.rules.evaluate=async context=>({wallet:context.scope.wallet,rule_evaluation_deferred:true,...extra});
+    assert.equal((await f.tick()).state,'failed');
+    assert.equal(f.state().background_monitoring.last_success_at,null);
+  }
+});
+
+test('only a confirmed same-cycle commit may finish after a rule pauses its own target',async()=>{
+  for(const committed of [false,true]){
+    const f=fixture({continuations:true});await f.until('evaluate');
+    const run=f.state().background_monitoring.run;
+    f.policy.policies[0].paused=true;
+    let checks=0;
+    f.dependencies.rules.committed=async(ctx,targets)=>{
+      assert.equal(ctx.run_id,run.id);assert.deepEqual(targets,run.targets);checks++;
+      return committed;
+    };
+    const result=await f.tick();
+    assert.equal(result.state,committed?'complete':'paused');
+    assert.equal(checks,committed?2:1);
+    assert.deepEqual(f.state().background_monitoring.run.targets,run.targets);
+    assert.equal(f.calls.filter(v=>v==='rules.evaluate').length,Number(committed));
   }
 });
 
@@ -1053,6 +1160,50 @@ test('finished checks do no work before six-hour due time, then start a fresh gi
   assert.equal(f.calls.filter(c => c === 'history.start').length, 2);
 });
 
+test('scheduled peer maintenance sees the completed run and can yield without delaying the due tick', async () => {
+  const f=fixture({continuations:true}), calls=[];
+  f.repository.maintainPeerHistory=async(...args)=>{calls.push(args);return {ready:false}};
+  await f.complete();
+  const old=f.state(),monitor=old.background_monitoring,due=Date.parse(monitor.next_check_at);
+  const count=f.calls.length,revision=f.revision();
+  f.advance(due-7200001-f.at());await f.tick();
+  assert.equal(calls.length,0);
+  f.advance(1);
+  const step=opts=>createBackgroundMonitoringWorker(f.dependencies).tick({runner_id:OTHER,...opts});
+  await step({retry:true});await step({yield_only:true});
+  assert.equal(calls.length,0);
+  const waiting=await f.tick();
+  assert.equal(waiting.state,'waiting');
+  assert.equal(Date.parse(waiting.retry_at),f.at()+900000);
+  assert.deepEqual(calls,[[revision,f.at(),monitor.run.id]]);
+  f.advance(due-f.at()-1);
+  assert.equal(Date.parse((await f.tick()).retry_at),due);
+  assert.deepEqual(f.state(),old);assert.equal(f.revision(),revision);assert.equal(f.calls.length,count);
+  f.advance(1);
+  assert.equal((await f.tick()).state,'running');
+  assert.notEqual(f.state().background_monitoring.run.id,monitor.run.id);
+  assert.equal(calls.length,2);
+});
+
+test('a lost maintenance receipt leaves the ledger, provider calls and source untouched for retry',async()=>{
+  const f=fixture();await f.complete();
+  const old=f.state(),before=f.calls.length,revision=f.revision();
+  const due=Date.parse(old.background_monitoring.next_check_at);
+  f.advance(due-3600000-f.at());
+  const order=[];
+  f.repository.maintainPeerHistory=async(head,at,run)=>{
+    assert.equal(head,revision);assert.equal(at,f.at());assert.equal(run,old.background_monitoring.run.id);
+    order.push('clean');
+    if(order.length===1)throw Error('lost cleanup receipt');
+    return {ready:true};
+  };
+  f.repository.prepareMonitoringSpace=async()=>{order.push('space');return {ready:true}};
+  await assert.rejects(f.tick(),/lost cleanup receipt/);
+  f.advance(900000);await f.tick();
+  assert.deepEqual(order,['clean','clean','space']);
+  assert.deepEqual(f.state(),old);assert.equal(f.calls.length,before);assert.equal(f.revision(),revision);
+});
+
 test('global pause and zero enabled policies save honest paused status without provider work', async () => {
   for (const global of [true, false]) {
     const f = fixture(); f.policy.paused = global;
@@ -1539,8 +1690,8 @@ test('a separate preparation job resumes after the old five-minute window withou
   assert.equal(f.revision(),revision);assert.equal(f.calls.length,calls);assert.deepEqual(f.state(),before);
 });
 
-async function preparedJobFixture(storageVersion){
- const f=fixture();await f.complete();const completed=Date.parse(f.state().background_monitoring.last_finished_at);f.advance(2500);const phases={},order=storageVersion===10
+async function preparedJobFixture(storageVersion,f=fixture()){
+ await f.complete();const completed=Date.parse(f.state().background_monitoring.last_finished_at);f.advance(2500);const phases={},order=storageVersion===10
   ?['initialize','ingest','context-ready','count-input','count-groups','price-input','price-groups','trees','cleanup','owned','reduce','publish','publication','confirmation']
   :['initialize','ingest','context-ready','owned','price-input','price-groups','count-input','count-groups','trees','cleanup','reduce','publish','publication','confirmation'];
  order.forEach((phase,i)=>{phases[phase]={at:new Date(completed+i*100).toISOString(),step:i+1,actor:'automatic'};});
@@ -2037,4 +2188,278 @@ test('context preparation is scoped to the completed cycle without advancing his
  const worker=createBackgroundMonitoringWorker(f.dependencies);assert.deepEqual(await worker.prewarm({runner_id:RUNNER,prewarm_stage:'context'}),{state:'pending'});assert.equal(contexts[0].prepare_stage,'context');assert.equal(contexts[0].deadline,f.at()+25000);assert.deepEqual(contexts[0].scope,before.background_monitoring.run.scope);assert.equal(contexts[0].prepare_progressive,undefined);
  assert.deepEqual(f.state(),before);assert.equal(f.revision(),revision);assert.deepEqual(f.calls,providers);
  for(const change of [{context_version:undefined},{context_version:2},{prepareContext:undefined}]){f.dependencies.dashboard={...dashboard,...change};await assert.rejects(createBackgroundMonitoringWorker(f.dependencies).prewarm({runner_id:RUNNER,prewarm_stage:'context'}),/BACKGROUND_PREWARM_UNSUPPORTED/);}
+});
+
+test('history exceptions report the operation and fixed cause without retrying or changing ledger compatibility',async()=>{
+  for(const [operation,error,code] of [
+    ['step', Error('Private storage is full. Saved data and progress are retained. Storage maintenance is needed before updating.'),'database_full'],
+    ['step', Error('database or disk is full (private details)'),'database_full'],
+    ['resume',Object.assign(Error('private'),{code:'STORAGE_CAPACITY_PAUSED'}),'admission_paused'],
+    ['start',Error('private'),'unclassified'],
+    ['status',Error('Shared source block digest differs'),'source_integrity'],
+    ['step',Error('Conflicting normalized record payload'),'payload_conflict'],
+    ['step',Error('Another request updated the saved state. Refresh and try again.'),'write_conflict'],
+    ['step',Error('private'),'unclassified'],
+  ]){
+    const f=fixture({continuations:true});await f.until(operation==='start'?'history_start':'history_poll');
+    if(operation==='resume')f.mutate(s=>{s.job.state='partial';s.job.reason='duration_limit';});
+    let calls=0;
+    f.dependencies.history[operation]=async()=>{calls++;throw error;};
+    const result=await f.tick();
+    assert.equal(calls,1);assert.deepEqual(result.history_failure,{operation,code});
+    assert.equal(result.state,operation==='start'?'blocked':'failed');
+    assert.equal(f.state().background_monitoring.reason,operation==='start'?'history_start_uncertain':'request_failed');
+    assert.equal(f.state().background_monitoring.run.lease,null);
+    assert.equal((await f.status()).history_failure,undefined);
+    assert.equal(f.calls.includes('rules.evaluate'),false);
+  }
+});
+test('failed history status preserves ordinary partial handling and discards display text',async()=>{
+  const f=fixture();await f.until('history_poll');
+  f.mutate(s=>{s.job.state='failed';s.job.reason='private';});
+  const result=await f.tick();
+  assert.deepEqual(result.history_failure,{operation:'status',code:'job_failed'});
+  assert.equal(f.state().background_monitoring.reason,'history_partial');
+});
+test('storage failure during history checkpoint is distinct from page processing',async()=>{
+  const f=fixture();await f.until('history_poll');
+  const step=f.dependencies.history.step,append=f.repository.append;
+  f.dependencies.history.step=async(...args)=>{
+    const result=await step(...args);
+    f.repository.append=async(...input)=>{f.repository.append=append;throw Error('database or disk is full');};
+    return result;
+  };
+  const result=await f.tick();assert.deepEqual(result.history_failure,{operation:'checkpoint',code:'ledger_full'});
+  assert.equal(f.calls.filter(v=>v==='history.step').length,1);
+});
+
+test('gift exceptions expose only fixed categories for this tick without retrying',async()=>{
+  for(const [operation,error,code] of [
+    ['start',Object.assign(Error('secret'),{code:'STORAGE_CAPACITY_PAUSED'}),'admission_paused'],
+    ['step',Error('database or disk is full secret'),'database_full'],
+    ['step',Object.assign(Error('secret'),{code:'SQLITE_TOOBIG'}),'size_limit'],
+    ['status',Error('secret'),'unclassified'],
+    ['step',Error('Conflicting normalized record payload'),'payload_conflict'],
+  ]){
+    const f=fixture(); if(operation!=='start')await f.until('gift_poll');
+    let calls=0;
+    f.dependencies.gifts[operation]=async(input,context,trace)=>{
+      calls++; Object.assign(trace,operation==='step'?{stage:'after',phase:'append',provider:'ok'}:{stage:'secret',phase:'secret',provider:'secret'});
+      throw error;
+    };
+    const result=await f.tick();
+    assert.equal(calls,1);assert.equal(result.state,'failed');
+    assert.deepEqual(result.gift_failure,{operation,code,...(operation==='step'?{stage:'after',phase:'append',provider:'ok'}:{stage:'unknown',phase:'entry',provider:'other'})});
+    assert.equal(result.history_failure,undefined);
+    assert.equal(f.state().background_monitoring.reason,'request_failed');
+    assert.equal(f.state().background_monitoring.run.lease,null);
+    assert.equal((await f.status()).gift_failure,undefined);
+  }
+});
+test('a saved failed gift job is reported without changing the history transition',async()=>{
+  const f=fixture();await f.until('gift_poll');
+  f.mutate(s=>{s.gift_refresh.run.state='failed';s.gift_refresh.run.reason='secret';});
+  const result=await f.tick();
+  assert.equal(result.gift_failure.code,'job_failed');
+  assert.equal(f.state().background_monitoring.run.stage,'history_start');
+  assert.ok(!JSON.stringify(result).includes('secret'));
+});
+
+// Test fixture only. The scheduler receives this predicate from Telegram runtime access.
+// The older GitHub runtime lacks that export. Copy from lib/history-refresh, SHA256
+// aefbd1243efeed290493274a3e41d9855c848607c4b18dce54fef7e73a599c08.
+function expiredAutomaticHistory(state,run,at){
+  const job=state?.job,b=job?.background_history,scope=run?.scope,previous=run?.previous_history_job_id;
+  return Number.isSafeInteger(at)&&at>0&&run?.history_job_id===null
+    &&Number.isSafeInteger(job?.id)&&job.id>0&&job.kind==='rental_prices'&&['running','queued'].includes(job.state)
+    // A lost start reply leaves the last acknowledged ID in the ledger.
+    // Job IDs increase on allocation. Equal IDs use the linked resume path.
+    &&(previous===null||Number.isSafeInteger(previous)&&previous>0&&previous<job.id)
+    &&job.stop_requested!==true&&job.reason!=='stopped_by_you'&&job.price_check_id==null&&!job.startup_comparisons
+    &&Number.isSafeInteger(job.invocation_deadline)&&job.invocation_deadline>0&&job.invocation_deadline<=at
+    &&Number.isSafeInteger(job.lease_until)&&job.lease_until>=0&&job.lease_until<=at
+    &&b?.version===1&&Number.isSafeInteger(b.record_storage_floor)&&b.record_storage_floor>=0
+    &&b.record_storage_floor===(state.record_storage_floor??0)
+    &&Number.isSafeInteger(scope?.credential_version)&&scope.credential_version===job.private_credential_version
+    &&typeof scope.wallet==='string'&&scope.wallet.length>0&&b.scope?.wallet===scope.wallet
+    &&Array.isArray(run.targets)&&run.targets.length>0&&Array.isArray(b.targets)
+    &&JSON.stringify([...run.targets].sort())===JSON.stringify(b.targets);
+}
+
+test('only an expired automatic history job with a lost ledger link can yield its slot',async()=>{
+ for(const change of [null,{state:'partial'},{reason:'stopped_by_you'},{stop_requested:true},{kind:'prices'},
+   {lease_until:START+1e6},{invocation_deadline:START+1e6},{lease_until:-1},{private_credential_version:2},
+   {price_check_id:9},{background_history:null},{wallet:address(77)},{targets:[address(2)]},{record_storage_floor:9}]){
+   const f=fixture(),job={id:214,kind:'rental_prices',state:'running',lease_until:START-1000,invocation_deadline:START-1,
+     private_credential_version:1,background_history:{version:1,targets:[address(2),address(3)],record_storage_floor:0,scope:{wallet:address(1)}}};
+   if(change?.wallet)job.background_history.scope.wallet=change.wallet;
+   else if(change?.targets||change?.record_storage_floor)Object.assign(job.background_history,change);
+   else Object.assign(job,change);
+   f.mutate(state=>{state.job=copy(job)});
+   f.dependencies.history.expiredAutomatic=expiredAutomaticHistory;
+   const run={scope:f.scope(),targets:[address(2),address(3)],previous_history_job_id:213,history_job_id:null};
+   assert.equal(expiredAutomaticHistory(f.state(),run,START),!change,JSON.stringify(change));
+   if(!change){
+     for(const id of [214,215,0,-1,1.5,'213',undefined])
+       assert.equal(expiredAutomaticHistory(f.state(),{...run,previous_history_job_id:id},START),false,String(id));
+     assert.equal(expiredAutomaticHistory(f.state(),{...run,history_job_id:214},START),false);
+   }
+   const start=f.dependencies.history.start;
+   f.dependencies.history.start=async(...args)=>{
+     assert.deepEqual(f.state().job,job);
+     assert.equal(f.state().background_monitoring.run.expired_history_job_id,214);
+     return start(...args);
+   };
+   const result=await f.complete();
+   assert.equal(f.calls.includes('history.start'),!change,JSON.stringify(change));
+   assert.equal(f.calls.includes('history.resume'),false);
+   if(change)assert.deepEqual(f.state().job,job);
+   else assert.equal(result.state,'complete');
+ }
+});
+
+async function automaticHistoryFixture(){
+  const f=fixture({continuations:true});
+  f.dependencies.history.expiredAutomatic=expiredAutomaticHistory;
+  return f;
+}
+
+test('a lost start after a completed cycle skips only the newer expired job, then continues normally',async()=>{
+  const f=await automaticHistoryFixture(),history=f.dependencies.history;
+  const start=history.start,step=history.step,starts=[],steps=[];
+  history.start=async(...args)=>{
+    const {previous_history_job_id,expired_history_job_id}=f.state().background_monitoring.run;
+    const result=await start(...args);
+    starts.push([previous_history_job_id,expired_history_job_id,result.job.id]);
+    if(result.job.id===2){
+      f.mutate(({job})=>{
+        job.private_credential_version=f.scope().credential_version;
+        Object.assign(job.background_history,{record_storage_floor:0,scope:{wallet:f.scope().wallet}});
+      });
+      throw Error('reply lost after commit');
+    }
+    return result;
+  };
+  history.step=async(input,...args)=>{steps.push(input.job_id);return step(input,...args);};
+  assert.equal((await f.complete()).state,'complete');
+  f.advance(LIMITS.cadence_ms);
+  assert.equal((await f.complete()).state,'blocked');
+  const lost=f.state();
+  assert.equal(lost.background_monitoring.reason,'history_start_uncertain');
+  assert.equal(lost.background_monitoring.run.previous_history_job_id,1);
+  assert.equal(lost.background_monitoring.run.history_job_id,null);
+  assert.equal(lost.job.id,2);
+  assert.equal(lost.job.state,'running');
+  for(const id of [3,4]){
+    f.advance(LIMITS.cadence_ms);
+    assert.ok(f.at()>lost.job.invocation_deadline&&f.at()>lost.job.lease_until);
+    assert.equal((await f.complete()).state,'complete');
+    assert.equal(f.state().background_monitoring.run.history_job_id,id);
+    assert.equal(f.state().background_monitoring.run.history_complete,true);
+  }
+  assert.deepEqual(starts,[[null,null,1],[1,null,2],[1,2,3],[3,null,4]]);
+  assert.deepEqual(steps,[1,1,3,3,4,4]);
+  assert.ok(!f.calls.includes('history.resume'));
+});
+
+async function lostHistoryFixture(){
+  const f=await automaticHistoryFixture();
+  f.mutate(s=>{s.job={
+    id:214,kind:'rental_prices',state:'running',lease_until:START-1000,invocation_deadline:START-1,
+    private_credential_version:1,background_history:{version:1,targets:[address(2),address(3)],
+      record_storage_floor:0,scope:{wallet:address(1)}}};});
+  return f;
+}
+
+test('a runtime without the expiry predicate keeps the unlinked job untouched',async()=>{
+  const f=await lostHistoryFixture(),job=f.state().job;
+  delete f.dependencies.history.expiredAutomatic;
+  assert.equal((await f.complete()).state,'partial');
+  assert.equal(f.state().background_monitoring.reason,'collection_running');
+  assert.deepEqual(f.state().job,job);
+  assert.ok(!f.calls.some(c=>c.startsWith('history.')));
+});
+
+test('an expired history handoff rechecks the ID, owner, lease, and cancellation on a stale intent write',async()=>{
+  for(const change of [{id:215},{lease_until:START+1e6},{invocation_deadline:START+1e6},
+    {private_credential_version:2},{stop_requested:true},{startup_comparisons:{version:2}},{state:'complete'}]){
+    const f=await lostHistoryFixture();
+    await f.until('history_start');
+    let injected=false;
+    const append=f.repository.append;
+    f.repository.append=async(expected,event,walletFence)=>{
+      if(event.state.background_monitoring.run.intent==='history_start'&&!injected){
+        f.mutate(s=>Object.assign(s.job,change));injected=true;
+      }
+      return append(expected,event,walletFence);
+    };
+    const result=await f.tick();
+    assert.ok(injected);
+    assert.equal(result.state,'blocked',JSON.stringify(change));
+    assert.equal(f.state().background_monitoring.reason,'history_changed');
+    assert.equal(f.state().background_monitoring.run.lease,null);
+    assert.ok(!f.calls.some(c=>c.startsWith('history.')));
+    assert.ok(!f.events.some(e=>e.state.background_monitoring.run.intent==='history_start'));
+  }
+});
+
+test('a stale start response cannot turn the unlinked expired ID into an owned cursor',async()=>{
+  const f=await lostHistoryFixture();
+  await f.until('history_start');
+  f.dependencies.history.start=async()=>({job:f.state().job});
+  assert.equal((await f.tick()).state,'blocked');
+  assert.equal(f.state().background_monitoring.reason,'history_changed');
+  assert.equal(f.state().background_monitoring.run.history_job_id,null);
+  assert.equal(f.state().job.id,214);
+});
+
+test('lost-link recovery pairs a new history job with analytics, incremental rules and dashboard confirmation',async()=>{
+  const f=await lostHistoryFixture();
+  const targets=Array.from({length:148},(_,i)=>address(i+2));
+  f.policy.policies=targets.map(nft_address=>({nft_address,enabled:true,paused:false}));
+  f.mutate(s=>{s.job.background_history.targets=[...targets].sort();});
+  const {gifts,rules}=f.dependencies;
+  const start=gifts.start,step=gifts.step,evaluate=rules.evaluate;
+  gifts.start=async(...args)=>{
+    const result=await start(...args);
+    f.mutate(s=>{s.gift_refresh.run.total=targets.length;});
+    result.run.total=targets.length;
+    return result;
+  };
+  gifts.step=async(...args)=>{
+    f.mutate(s=>{s.gift_refresh.run.checked+=73;});
+    return step(...args);
+  };
+  let captures=0,units=0;
+  f.dependencies.analytics={version:1,refresh:async()=>{
+    captures++;
+    return {state:'saved',period_days:30,captured_at:new Date(f.at()).toISOString()};
+  }};
+  rules.evaluate=async context=>++units===1?{wallet:f.scope().wallet,rule_evaluation_pending:true}:evaluate(context);
+  const read=f.repository.read,append=f.repository.append;
+  let monitorRevision=129,monitorFence;
+  f.repository.read=async()=>{
+    monitorFence=Object.freeze({policy:monitorRevision+71});
+    return {...await read(),monitorRevision,monitorFence};
+  };
+  f.repository.append=async(expected,event,fence)=>{
+    assert.equal(event.monitorRevision,monitorRevision);
+    assert.equal(event.monitorFence,monitorFence);
+    const saved=await append(expected,event,fence);
+    if(saved)monitorRevision++;
+    return saved;
+  };
+  await preparedJobFixture(10,f);
+  const {run,state}=f.state().background_monitoring;
+  assert.equal(state,'complete');
+  assert.equal(run.checked,148);
+  assert.equal(run.gift_complete,true);assert.equal(run.history_complete,true);
+  assert.equal(f.calls.filter(c=>c==='history.start').length,1);
+  assert.equal(f.calls.includes('history.resume'),false);
+  assert.notEqual(run.history_job_id,214);
+  assert.equal(f.state().job.id,run.history_job_id);
+  assert.equal(captures,1);assert.equal(units,2);
+  const proof=await createBackgroundMonitoringWorker(f.dependencies).preparationTick({runner_id:OTHER},true);
+  assert.equal(proof.state,'prepared');
+  assert.equal(proof.preparation_evidence.cycle_id,run.id);
 });

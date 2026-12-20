@@ -28,3 +28,20 @@ export function preparationResume(proof, result, completedAt=0){
     ||!count(resume.step)||resume.step<1||resume.step>=result.step)return null;
   return resume;
 }
+
+export const PREPARATION_SUBSTAGES=Object.freeze(['source_check','job_claim','context_restore','source_scan','context_encode','artifact_write','artifact_read',
+  'owned_restore','owned_scan','owned_encode','group_reduce','tree_build','tree_reduce','cache_publish','cache_confirm','job_checkpoint','derived_retirement']);
+export function readPreparationTelemetry(value) {
+  const plain=item=>item!==null&&typeof item==='object'&&!Array.isArray(item),number=item=>Number.isSafeInteger(item)&&item>=0&&item<=1099511627776,
+    exact=(item,keys)=>Object.keys(item).sort().join(',')===[...keys].sort().join(',');
+  if(!plain(value)||!exact(value,['version','operation_id','phase','substage','clock','elapsed_ms','stages'])||value.version!==1
+    ||!/^([a-f0-9]{64})$/.test(value.operation_id)||!PREPARATION_PHASES.includes(value.phase)||!PREPARATION_SUBSTAGES.includes(value.substage)
+    ||!['monotonic','wall'].includes(value.clock)||!number(value.elapsed_ms)||value.elapsed_ms>90000||!Array.isArray(value.stages)||value.stages.length>PREPARATION_SUBSTAGES.length)return null;
+  const seen=new Set(),stages=[];
+  for(const item of value.stages){
+    if(!plain(item)||!exact(item,['stage','calls','elapsed_ms','rows','bytes_read','bytes_written','bytes_encoded'])||!PREPARATION_SUBSTAGES.includes(item.stage)||seen.has(item.stage)
+      ||!['calls','elapsed_ms','rows','bytes_read','bytes_written','bytes_encoded'].every(key=>number(item[key]))||item.calls<1||item.elapsed_ms>90000)return null;
+    seen.add(item.stage);stages.push({...item});
+  }
+  return {version:1,operation_id:value.operation_id,phase:value.phase,substage:value.substage,clock:value.clock,elapsed_ms:value.elapsed_ms,stages};
+}

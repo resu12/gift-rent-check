@@ -2,12 +2,14 @@
 // identity is accepted. Administrative credentials and deployed source stay in
 // memory and never become log or artifact output.
 import {readFileSync} from 'node:fs';
-import {randomBytes} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {adminModuleSources} from './admin-module-sources.mjs';
+import {peerWakeRunner,peerWakeCanContinue,peerWakeLimits} from './peer-window-schedule.mjs';
 import {requireId,validateAuthenticatedDestination,validateServerlessEnvironment} from './destination.mjs';
+import {giftFields} from '../worker/history-monitoring.js';
 import {readPreparationTelemetry,PREPARATION_SUBSTAGES,PREPARATION_PHASES,preparationPhaseOrder,preparationResume} from '../worker/monitoring.js';
 
 export const MONITORING_ENDPOINT='endpoints/backgroundMonitoringTick';
@@ -215,6 +217,26 @@ export function createMonitoringAdminApi({token,appId,env=process.env,fetch:requ
 export function monitoringSummary(value) {
   if(!object(value)||!states.has(value.state))fail();
   const result={state:value.state};
+  if(Object.hasOwn(value,'gift_failure')) {
+    const d=value.gift_failure;
+    if(!object(d)||Object.keys(d).sort().join(',')!=='code,operation,phase,provider,stage'
+      ||Object.hasOwn(value,'history_failure')||!(d.code==='job_failed'?['running','waiting','partial','blocked','failed']:['failed']).includes(value.state)
+      ||!giftFields.operation.includes(d.operation)
+      ||!giftFields.stage.includes(d.stage)
+      ||!giftFields.phase.includes(d.phase)
+      ||!giftFields.provider.includes(d.provider)
+      ||!giftFields.code.includes(d.code))fail();
+    result.gift_failure={operation:d.operation,stage:d.stage,phase:d.phase,provider:d.provider,code:d.code};
+  }
+  if(Object.hasOwn(value,'history_failure')) {
+    const diagnostic=value.history_failure;
+    if(!object(diagnostic)||Object.keys(diagnostic).sort().join(',')!=='code,operation'
+      ||!['start','status','resume','step','checkpoint'].includes(diagnostic.operation)
+      ||!['admission_paused','database_full','payload_conflict','source_integrity','write_conflict','invalid_result',
+        'job_changed','ledger_full','ledger_admission','job_failed','unclassified'].includes(diagnostic.code)
+      ||!(diagnostic.code==='job_failed'?['running','waiting','partial','blocked','failed']:['failed','blocked']).includes(value.state))fail();
+    result.history_failure={operation:diagnostic.operation,code:diagnostic.code};
+  }
   for(const field of ['checked','total','proposals'])if(Object.hasOwn(value,field)) {
     if(!Number.isSafeInteger(value[field])||value[field]<0||value[field]>1000000)fail();result[field]=value[field];
   }
@@ -240,8 +262,113 @@ export function monitoringSummary(value) {
   return result;
 }
 
+// An approval is a reviewed finite set of packets at one exact source head.
+// Never load it from user input, an environment switch, or a scheduler event.
+// An unapproved build does not even include the maintenance module.
+const approvedPeerPlan=null;
+function verifyPeerDependencies(modules) {
+  // These deployed readers and codecs participate in the approval proof.
+  // A legacy deployment can otherwise pass the usual monitoring v1 check.
+  for(const [name,fn,hash] of [
+    ['lib/cloud-repository','validPeerWindowRow','d322fe4226778c254bef7df6d7046c5f8fb26f95b2de4691b29da705617c62ed'],
+    ['lib/personal-analytics','utf8Bytes','abab05ef64ab90496a521402f27453be53e35e99a2cff950e750d3dbb878683e'],
+    ['lib/ton-price-decoder','sha256','e50503bfa1af30f9707f0bbfed4c788618c513dc6ceca692fdfc1d155f69ef7a']
+  ]) {
+    const source=modules[name];
+    if(typeof source!=='string'||!source.includes('export function '+fn+'(')
+        ||createHash('sha256').update(source).digest('hex')!==hash)fail('capability_missing','sources');
+  }
+}
+export function bindPeerMaintenance(sources,approval) {
+  if(approval===null)return sources;
+  const retiring=approval?.kind==='preparation';
+  if(!object(approval)||Object.keys(approval).sort().join(',')!==(retiring?'head,kind,notBefore,root,run,until':'head,notBefore,root,run,until'))fail('source_error','sources');
+  const {root,head,run,notBefore,until}=approval;
+  if(typeof root!=='string'||!/^[a-f0-9]{64}$/.test(root)||!Number.isSafeInteger(head)||head<1
+      ||typeof run!=='string'||!/^[a-f0-9]{64}:\d+$/.test(run)||!Number.isSafeInteger(notBefore)||notBefore<1
+      ||!Number.isSafeInteger(until)||until<=notBefore||until-notBefore>7200000)fail('source_error','sources');
+  const anchor='const worker=createBackgroundMonitoringWorker(access);';
+  if(sources.entrypointSource.split(anchor).length!==2||!sources.coreSource?.includes('repository.maintainPeerHistory('))
+    fail('source_error','sources');
+  const peerSource=readFileSync(new URL(retiring?'./peer-window-transition.mjs':'./peer-window-native.mjs',import.meta.url),'utf8')
+    .replaceAll("from '../tgcloud/lib/","from './");
+  const entry=retiring?'pinnedPeerPreparation':'pinnedPeerMaintenance',receipt=retiring?'peerPreparationReceipt':'peerMaintenanceReceipt';
+  if(!peerSource.includes('export function '+entry+'(')||!peerSource.includes('export async function '+receipt+'('))
+    fail('source_error','sources');
+  const imports=retiring?'pinnedPeerPreparation as pinnedPeerMaintenance,peerPreparationReceipt as peerMaintenanceReceipt':'pinnedPeerMaintenance,peerMaintenanceReceipt';
+  const prelude="import {db as peerStorage} from 'sdk';\nimport {"+imports+"} from '../lib/peer-window-native.js';\n";
+  // Each endpoint call commits at most one packet. Only an unambiguous
+  // intermediate commit permits the driver to issue another distinct call.
+  const guarded=`const peerPin=Object.freeze(${JSON.stringify({root,head,run,notBefore,until})});
+    let writing=false,uncertain=false,receipt=null;
+    const maintenanceDB={
+      async get(...args){
+        try{return await peerStorage.get(...args);}
+        catch(error){uncertain=writing;throw error;}
+      },
+      async run(...args){
+        writing=true;
+        try{return await peerStorage.run(...args);}
+        catch(error){uncertain=true;throw error;}
+      }
+    };
+    const execute=pinnedPeerMaintenance(maintenanceDB,peerPin);
+    const maintainPeerHistory=async(head,at,run)=>{
+      try{
+        // A delayed first request can arrive after the host's scheduling
+        // decision. Leave enough time for a full request and verified close.
+        if(head===peerPin.head&&run===peerPin.run&&at>=peerPin.notBefore&&at<peerPin.until&&
+           at+${peerWakeLimits.requestMs+peerWakeLimits.closeMs}>=peerPin.until){
+          receipt='blocked';
+          return {ready:true};
+        }
+        const progress=await execute(head,at,run,input.runner_id);
+        if(progress?.blocked==='changed'){
+          receipt='blocked';
+          return progress;
+        }
+        // The approved run's caches may already have been retired. Still
+        // check pressure, but never start its dashboard again on this wake.
+        if(progress?.skipped==='closed'||progress?.skipped==='duplicate'||(progress?.completed>0&&progress.committed!==true)){
+          receipt='closed';
+          return progress;
+        }
+        if(progress?.skipped!==undefined||progress?.committed!==true)return progress;
+        if(!writing)throw new BackgroundMonitoringError('BACKGROUND_OPERATION_FAILED');
+        receipt=progress.ready===false&&Number.isSafeInteger(progress.completed)&&progress.completed>0?'more':'committed';
+      }catch(error){
+        // Only a thrown storage call during or following the write is
+        // ambiguous. A rejected integrity check always remains a failure.
+        if(!uncertain||head!==peerPin.head||run!==peerPin.run||at<peerPin.notBefore||at>=peerPin.until)throw error;
+        let proven=false;
+        try{proven=await peerMaintenanceReceipt(peerStorage,peerPin,input.runner_id)===true;}
+        catch{ /* Preserve the original storage error when the read fails. */ }
+        if(!proven)throw error;
+        receipt='reconciled';
+      }
+      return {ready:false};
+    };
+    const base=createBackgroundMonitoringWorker({...access,repository:{...access.repository,maintainPeerHistory}});
+    const worker={...base,
+      async tick(args){
+        const result=await base.tick(args);
+        // A refused packet leaves the old completed ledger untouched. Keep
+        // pressure checks intact but do not claim that completion as new.
+        if((receipt==='blocked'||receipt==='closed')&&result.state==='complete')return {state:'partial',peer_maintenance:receipt};
+        return receipt&&result.state==='waiting'?{state:'partial',peer_maintenance:receipt}:result;
+      },
+      async status(args){
+        const result=await base.status(args),at=Date.parse(result.server_time);
+        if(result.state==='complete'&&result.runner_acknowledged===false&&at>=peerPin.notBefore&&at<peerPin.until
+            &&await peerMaintenanceReceipt(peerStorage,peerPin,input.runner_id)===true)
+          return {state:'partial',peer_maintenance:'recovered'};
+        return result;
+      }};`;
+  return {...sources,peerSource,entrypointSource:prelude+sources.entrypointSource.replace(anchor,guarded)};
+}
 export function loadMonitoringSources() {
   return {coreSource:readFileSync(new URL('../worker/monitoring.js',import.meta.url),'utf8'),
+    historySource:readFileSync(new URL('../worker/history-monitoring.js',import.meta.url),'utf8'),
     evidenceSource:readFileSync(new URL('../worker/preparation-evidence.js',import.meta.url),'utf8'),
     entrypointSource:readFileSync(new URL('../worker/entrypoint.js',import.meta.url),'utf8')};
 }
@@ -293,11 +420,16 @@ export async function runBackgroundMonitoring({api,enabled=false,check=false,ret
   const basisRequests=canContinue?cap.prewarm_basis_requests:1,ownedRequests=canOwned?(canOwnedContinue?cap.prewarm_owned_requests:1):0,
     prewarmReserve=canJob?cap.prewarm_ms+cap.prewarm_confirm_ms:cap.prewarm_ms*(canSplit?basisRequests+1+ownedRequests+(canContext?1:0):1)+(canConfirm?cap.prewarm_confirm_ms:0),
     prewarmOperations=canJob?2:canSplit?basisRequests+2+ownedRequests+(canContext?1:0):canConfirm?2:1;
-  const {coreSource,evidenceSource,entrypointSource}=loadSources();
+  const approval=retry&&!check?null:approvedPeerPlan;
+  if(approval!==null)verifyPeerDependencies(deployed.canonical_modules);
+  const {coreSource,evidenceSource,historySource,entrypointSource,peerSource}=bindPeerMaintenance(loadSources(),approval);
   const sources=adminModuleSources(deployed.canonical_modules,{'lib/background-monitoring':coreSource,
+    ...(peerSource===undefined?{}:{'lib/peer-window-native':peerSource}),
+    ...(historySource===undefined?{}:{'lib/history-monitoring':historySource}),
     ...(evidenceSource===undefined?{}:{'lib/preparation-evidence':evidenceSource})},MONITORING_ENDPOINT,entrypointSource);
   if(check){const result={state:'ready',modules:Object.keys(sources).length};emit(result);return result;}
-  const runner=random();if(typeof runner!=='string'||!/^[0-9a-f]{64}$/.test(runner))fail();
+  const wake=random();if(typeof wake!=='string'||!/^[0-9a-f]{64}$/.test(wake))fail();
+  let runner=wake,packetCount=0;
   // A manual portfolio check is an independent saved intent, not a new price
   // monitoring cycle. It runs even when policies are paused, under this same
   // invocation's time/request limits. No Start, retry grant or target is sent.
@@ -359,7 +491,7 @@ export async function runBackgroundMonitoring({api,enabled=false,check=false,ret
       ...(retry===true&&!tickAttempted?{retry:true}:{}),...(canDeferCompletion&&!completionFits?{defer_completion:true}:{})})};
     if(!readOnly)tickAttempted=true;
     let response;
-    try {response=await api.runFunction(sources,input,{timeoutMs:requestTime()});}
+    try {response=await api.runFunction(sources,input,{timeoutMs:packetCount?Math.min(requestTime(),peerWakeLimits.requestMs):requestTime()});}
     catch(error) {
       if(!recoverable(error)&&!ambiguousExecution(error))throw error;
       emit({state:'recovering',...diagnostic(error)});
@@ -371,6 +503,16 @@ export async function runBackgroundMonitoring({api,enabled=false,check=false,ret
     operationFailure(response?.result,readOnly?'status':'tick');
     let observed;try {observed=monitoringSummary(response?.result);}catch{fail('invalid_result',readOnly?'status':'tick');}
     if(budgetInspection) {summary=observed;break;}
+    if(approval!==null&&Object.hasOwn(response.result,'peer_maintenance')) {
+      const kind=response.result.peer_maintenance;
+      if(yieldOnly||observed.state!=='partial'||Object.keys(response.result).sort().join(',')!=='peer_maintenance,state'
+          ||!(statusOnly?kind==='recovered':['committed','more','reconciled','blocked','closed'].includes(kind)))fail('invalid_result',readOnly?'status':'tick');
+      const receipt={state:'partial',peer_maintenance:kind};emit(receipt);
+      if(kind!=='more'||step+1>=cap.steps||remaining()<3*cap.request_ms||
+          !peerWakeCanContinue(++packetCount,monotonic()-began,now(),approval.until))return receipt;
+      runner=peerWakeRunner(wake,packetCount);
+      continue;
+    }
     // A previous cycle's terminal ledger may be visible before an uncertain
     // tick claims its run. Only acknowledge terminal results for this runner;
     // otherwise keep reading without replaying the tick or claiming success.
