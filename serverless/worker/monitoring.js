@@ -1,25 +1,8 @@
-import {PREPARATION_PHASES,preparationPhaseOrder,preparationResume} from './preparation-evidence.js';
-export {PREPARATION_PHASES,preparationPhaseOrder,preparationResume} from './preparation-evidence.js';
+import {retryStorage, giftReply, giftFailure, historyFailure, historyTimeframe, ledgerFailure, historyReply} from './history-monitoring.js';
+import {PREPARATION_PHASES,preparationPhaseOrder,preparationResume,PREPARATION_SUBSTAGES,readPreparationTelemetry} from './preparation-evidence.js';
+export {PREPARATION_PHASES,preparationPhaseOrder,preparationResume,PREPARATION_SUBSTAGES,readPreparationTelemetry} from './preparation-evidence.js';
 
-// Portable orchestration only. The hosting bridge supplies owner authorization,
-// provider budgets and a guard that checks this checkpoint before every write
-// and provider request. This worker has no transaction or notification API.
-export const PREPARATION_SUBSTAGES=Object.freeze(['source_check','job_claim','context_restore','source_scan','context_encode','artifact_write','artifact_read',
-  'owned_restore','owned_scan','owned_encode','group_reduce','tree_build','tree_reduce','cache_publish','cache_confirm','job_checkpoint','derived_retirement']);
-export function readPreparationTelemetry(value) {
-  const plain=item=>item!==null&&typeof item==='object'&&!Array.isArray(item),number=item=>Number.isSafeInteger(item)&&item>=0&&item<=1099511627776,
-    exact=(item,keys)=>Object.keys(item).sort().join(',')===[...keys].sort().join(',');
-  if(!plain(value)||!exact(value,['version','operation_id','phase','substage','clock','elapsed_ms','stages'])||value.version!==1
-    ||!/^([a-f0-9]{64})$/.test(value.operation_id)||!PREPARATION_PHASES.includes(value.phase)||!PREPARATION_SUBSTAGES.includes(value.substage)
-    ||!['monotonic','wall'].includes(value.clock)||!number(value.elapsed_ms)||value.elapsed_ms>90000||!Array.isArray(value.stages)||value.stages.length>PREPARATION_SUBSTAGES.length)return null;
-  const seen=new Set(),stages=[];
-  for(const item of value.stages){
-    if(!plain(item)||!exact(item,['stage','calls','elapsed_ms','rows','bytes_read','bytes_written','bytes_encoded'])||!PREPARATION_SUBSTAGES.includes(item.stage)||seen.has(item.stage)
-      ||!['calls','elapsed_ms','rows','bytes_read','bytes_written','bytes_encoded'].every(key=>number(item[key]))||item.calls<1||item.elapsed_ms>90000)return null;
-    seen.add(item.stage);stages.push({...item});
-  }
-  return {version:1,operation_id:value.operation_id,phase:value.phase,substage:value.substage,clock:value.clock,elapsed_ms:value.elapsed_ms,stages};
-}
+// The bridge enforces authorization, budgets and checkpoint guards.
 export const BACKGROUND_MONITORING_LIMITS = Object.freeze({
   cadence_ms: 6 * 60 * 60 * 1000, run_ms: 20 * 60 * 1000,
   lease_ms: 120000, history_steps: 100, history_resumes: 3, history_daily_attempts: 800, manual_retry_ms: 60000,
@@ -33,7 +16,7 @@ const STATES = new Set(['running', 'complete', 'partial', 'paused', 'blocked', '
 const REASONS = new Set(['monitoring_paused', 'no_enabled_gifts', 'rules_changed', 'scope_changed',
   'gift_update_running', 'collection_running', 'gift_refresh_partial', 'history_partial',
   'history_limit', 'history_start_uncertain', 'history_changed', 'gift_refresh_changed',
-  'request_failed', 'run_deadline', 'history_stopped']);
+  'request_failed', 'run_deadline', 'history_stopped', 'rule_refresh_required']);
 const STAGES = new Set(['gift_start', 'gift_poll', 'history_start', 'history_poll', 'analytics', 'evaluate', 'done']);
 const INTENTS = new Set(['gift_start', 'gift_step', 'gift_resume', 'history_start', 'history_step', 'history_resume', 'analytics_refresh', 'evaluate']);
 const ANALYTICS_STATES = new Set(['saved', 'fresh', 'busy', 'limited', 'unavailable']);
@@ -85,8 +68,7 @@ function analyticsResult(value) {
   return Object.fromEntries(['state', 'period_days', 'captured_at', 'reason', 'retry_at']
     .filter(key => value[key] !== undefined).map(key => [key, value[key]]));
 }
-// Hourly wake-ups do not imply hourly checks. Also protect saved ledgers from
-// the old fixed-slot schedule, which could follow a late run less than 6h later.
+// Enforce the full interval even on legacy fixed-slot ledgers.
 const automaticDue = ledger => Math.max(time(ledger.next_check_at) ?? 0,
   ledger.run.started_at + BACKGROUND_MONITORING_LIMITS.cadence_ms);
 const canonical = value => JSON.stringify(value, (_key, item) => object(item)
@@ -102,17 +84,6 @@ const activeTargets = rules => {
   return rules.paused ? [] : [...new Set(rules.policies.filter(policy => policy.enabled && !policy.paused)
     .map(policy => policy.nft_address))].sort();
 };
-function historyTimeframe(rules) {
-  let days = 30;
-  for (const policy of rules.policies.filter(item => item.enabled && !item.paused)) {
-    const effective = {...rules.defaults, ...policy.overrides};
-    for (const [enabled, value] of [[effective.decrease_enabled, effective.idle_days],
-      [effective.increase_enabled, effective.increase_window_days]]) {
-      if (enabled === true && Number.isSafeInteger(value) && value > 0) days = Math.max(days, Math.min(90, value));
-    }
-  }
-  return days <= 30 ? '30d' : days <= 60 ? '60d' : '90d';
-}
 export class BackgroundMonitoringError extends Error {
   constructor(code) { super(code); this.code = code; }
 }
@@ -160,8 +131,7 @@ export function projectBackgroundMonitoring(value, now = Date.now()) {
   if (ledger.run.personal_analytics) result.personal_analytics = analyticsResult(ledger.run.personal_analytics);
   if (ledger.state === 'running' && !pendingContinuation(ledger)) {
     result.run_deadline_at = iso(ledger.run.deadline);
-    // Allow a minute for the next driver request after the current lease or
-    // provider wait. Expose a display deadline, never the lease identity.
+    // Expose only the retry deadline.
     result.activity_expires_at = iso(Math.min(ledger.run.deadline,
       Math.max(ledger.run.started_at, ledger.run.next_action_at, ledger.run.lease?.until ?? 0) + 60000));
   }
@@ -184,6 +154,9 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
   }
   const now = async () => {const at = await clock(); if (!millis(at)) throw new BackgroundMonitoringError('BACKGROUND_CLOCK_INVALID'); return at;};
   const hasAnalytics = analytics?.version === 1 && typeof analytics.refresh === 'function';
+  // Only reservation admission can signal that dispatch definitely never
+  // happened. A generic full-disk error could follow an actual request.
+  const contention = error => error?.code === 'STORAGE_CAPACITY_PAUSED' && millis(error.storage_retry_at);
   const afterHistory = () => hasAnalytics ? 'analytics' : 'evaluate';
   const context = run => ({run_id: run.id, session_id: run.session_id, scope: clone(run.scope),
     lease: clone(run.lease), gift_run_id: run.gift_run_id, history_job_id: run.history_job_id,
@@ -204,16 +177,13 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
     const result = reply(ledger, at, ledger?.state === 'running' && ledger.run.deadline <= at ? 'partial' : null, ledger?.state === 'running'
       && !(continuation(ledger.run) && cycleDeadline(ledger.run) <= at)
       ? Math.max(ledger.run.next_action_at, ledger.run.lease?.until ?? 0, at) : ledger ? automaticDue(ledger) : null);
-    // A lost initial response may precede the claim. Never let a recovery read
-    // mistake the preceding cycle's completion for this runner's outcome.
+    // A lost reply can precede this runner's claim.
     if (runner_id !== undefined) result.runner_acknowledged = Boolean(ledger &&
       (ledger.run.last_runner_id === runner_id || ledger.run.id.startsWith(runner_id + ':')));
     return result;
   }
-  // A separate invocation prepares derived display data only AFTER a successful
-  // run has been saved. It cannot claim/extend a run or repeat provider work.
-  // The hosting callback must bound its reads and fence any cache write to this
-  // exact completed run and scope. An old runtime simply lacks this capability.
+  // Only a completed run can authorize bounded preparation for its own scope.
+  // Preparation cannot claim a run, extend it or call providers.
   async function prepareDashboard(request = {}, confirmOnly = false) {
     const {runner_id,prewarm_stage}=request,split=Object.hasOwn(request,'prewarm_stage'),progressive=Object.hasOwn(request,'prewarm_progressive');
     if (typeof runner_id !== 'string' || !/^[a-f0-9]{64}$/.test(runner_id))
@@ -289,8 +259,7 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
     const eligible=row=>row?.state==='complete'&&row.run.stage==='done'&&row.run.lease===null&&row.run.gift_complete===true
       &&row.run.history_complete===true&&row.last_success_at===row.last_finished_at&&time(row.last_finished_at)<=at;
     if(!eligible(ledger))return {version:1,state:'idle'};
-    // The completed cycle and exact scope authorize this separate derived job.
-    // A later scheduled runner needs no provider retry grant or old run lease.
+    // A later scheduled runner needs no old lease or provider retry grant.
     const input={run_id:ledger.run.id,session_id:ledger.run.session_id,scope:clone(ledger.run.scope),prewarm_only:true,
       preparation_job:true,cycle_completed_at:ledger.last_finished_at,prepare_stage:confirm?'job-confirm':'job',...(confirm?{confirm_only:true}:{}),
       deadline:at+(confirm?BACKGROUND_MONITORING_LIMITS.dashboard_confirm_ms:BACKGROUND_MONITORING_LIMITS.dashboard_prepare_ms)};
@@ -323,22 +292,19 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
   }
   async function append(saved, ledger, at, {allowScopeChange = false} = {}) {
     if (!allowScopeChange) await assertScope(ledger.run.scope, context(ledger.run));
-    // A changed-scope failure is metadata only. Fence it to the current wallet
-    // revision instead of retrying an obsolete scope that can never commit.
+    // Fence a changed-scope failure to the current wallet.
     const fence = allowScopeChange ? (await captureScope())?.wallet_revision : ledger.run.scope.wallet_revision;
     if (!count(fence)) throw new BackgroundMonitoringError('BACKGROUND_SCOPE_INVALID');
     const state = {...saved.state, background_monitoring: ledger};
     try {
       return await repository.append(saved.revision, {key: `background:${saved.revision + 1}:${ledger.run.id}:${ledger.run.claim_generation}`,
-        state, job: null, records: [], raw_body: null, observed_at: iso(at)}, fence);
+        monitorRevision:saved.monitorRevision, monitorFence:saved.monitorFence, state, job: null, records: [], raw_body: null, observed_at: iso(at)}, fence);
     } catch (error) {
       // Only fixed classifications cross the bridge. Never send SQL, parameters or host text.
       if (error instanceof BackgroundMonitoringError || error?.code === 'BACKGROUND_LEASE_LOST'
         || /(?:SCOPE|WALLET|CREDENTIAL|ACCOUNT)_CHANGED|BACKGROUND_SCOPE/.test(error?.code ?? '')) throw error;
-      if (error?.code === 'STORAGE_CAPACITY_PAUSED') throw new BackgroundMonitoringError('BACKGROUND_LEDGER_CAPACITY');
-      if (error?.message === 'Private storage is full. Saved data and progress are retained. Storage maintenance is needed before updating.')
-        throw new BackgroundMonitoringError('BACKGROUND_LEDGER_FULL');
-      if (/database or disk is full/i.test(error?.message ?? '')) throw new BackgroundMonitoringError('BACKGROUND_LEDGER_DISK');
+      const code = ledgerFailure(error);
+      if (code) throw new BackgroundMonitoringError(code);
       throw error;
     }
   }
@@ -388,17 +354,23 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
     await assertScope(claim.scope, context(claim));
     const current = await rules.status(context(claim)), targets = activeTargets(current);
     if (current.wallet !== claim.scope.wallet) throw new BackgroundMonitoringError('BACKGROUND_SCOPE_CHANGED');
+    if (claim.stage==='evaluate' && claim.targets.length && !current.paused && canonical(targets)!==canonical(claim.targets)
+        && await rules.committed?.(context(claim),claim.targets)===true) return {targets:claim.targets};
     if (!targets.length) return {stop: current.paused ? 'monitoring_paused' : 'no_enabled_gifts'};
     if (claim.targets.length && canonical(targets) !== canonical(claim.targets)) return {stop: 'rules_changed'};
     return {targets, history_timeframe: historyTimeframe(current)};
   }
-  async function intent(claim, kind) {
-    const ledger = await update(claim, row => {
+  async function intent(claim, kind, expiredId=null) {
+    const ledger = await update(claim, (row,at,state) => {
+      if(expiredId!==null&&(state.job?.id!==expiredId||history.expiredAutomatic?.(state,row.run,at)!==true))
+        return finished(row,at,'blocked','history_changed');
       row.run.intent = kind;
+      if(kind==='history_start')row.run.expired_history_job_id=expiredId;
       if (kind === 'history_step') row.run.history_steps++;
       if (kind === 'history_resume') row.run.history_resumes++;
       if (kind === 'gift_resume') row.run.gift_resumes = (row.run.gift_resumes ?? 0) + 1;
     });
+    if(ledger.state!=='running')return {stopped:ledger};
     const checked = await gate(ledger.run);
     if (checked.stop) return {stopped: await finish(ledger.run, 'paused', checked.stop)};
     return {run: ledger.run};
@@ -410,17 +382,14 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
     if (job.reason === 'stopped_by_you' || job.stop_requested === true) return true;
     const lease = job.lease_until ?? 0;
     if (!count(lease) || lease > at) return true;
-    // An allowance-ended listing scan is inactive. A separate history job can
-    // use the current slot; the listing's saved checkpoint remains resumable.
-    // A terminated hosting request may leave the raw state running or queued;
-    // require its saved invocation and request lease to have both expired.
+    // Both clocks must expire. Only the runtime can release an unlinked rental job.
     const active = ['running', 'queued'].includes(job.state);
     const expiredInvocation = active && millis(job.invocation_deadline) && job.invocation_deadline <= at;
     const automaticBudgetPause = job.startup_comparisons?.version === 2 && !job.startup_comparisons.manual_control
       && ['comparison_cycle_limit', 'monitoring_reserve'].includes(job.reason);
     const inactiveListing = job.kind === 'prices' && (expiredInvocation || job.state === 'partial'
       && (['invocation_limit', 'duration_limit'].includes(job.reason) || automaticBudgetPause));
-    if (active) return !expiredInvocation || !knownOld && !inactiveListing;
+    if (active) return !expiredInvocation || !knownOld && !inactiveListing && history.expiredAutomatic?.(state,run,at)!==true;
     return job.state === 'partial' && !knownOld && !inactiveListing;
   }
   function waitAt(value, at) {
@@ -528,7 +497,7 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
   async function saveHistory(claim, result) {
     const job = jobResult(result, claim);
     const selected = (await repository.read()).state.job;
-    if (selected?.id !== job.id) return finish(claim, 'blocked', 'history_changed');
+    if (selected?.id !== job.id || job.id===claim.expired_history_job_id) return finish(claim, 'blocked', 'history_changed');
     if(selected.reason==='background_scope_changed')return finish(claim,'blocked','scope_changed');
     return release(claim, (ledger, at) => {
       const run = ledger.run; run.history_job_id = job.id;
@@ -620,6 +589,20 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
         const manualRetry = Boolean(retry && old && old.state !== 'complete');
         const due = old ? automaticDue(old) : null;
         if (manualRetry && old.last_manual_retry_runner === runner_id) return reply(old, at, null, due);
+        // Only a private repository with an explicitly installed retention
+        // executor participates. Reserve the due tick for monitoring. An
+        // interrupted maintenance pass must be safe to repeat on the next wake.
+        if (!retry && !yield_only && old?.state==='complete' && due>at && due-at<=7200000 &&
+            typeof repository.maintainPeerHistory==='function') {
+          const progress=await repository.maintainPeerHistory(saved.revision,at,old.run.id);
+          if (progress?.ready!==true) return reply(old,at,'waiting',Math.min(due,at+900000));
+        }
+        // The private pressure gate can compact a bounded log page group
+        // between runs. Never touch a live claim, retry, or provider budget.
+        if (!retry && old?.state==='complete' && due-at<=7200000 && typeof repository.prepareMonitoringSpace==='function') {
+          const room=await repository.prepareMonitoringSpace(saved.revision,at);
+          if (!room.ready) return reply(old,at,'waiting',at+900000);
+        }
         if (old && due > at && (!manualRetry
           || (time(old.last_manual_retry_at) ?? 0) + BACKGROUND_MONITORING_LIMITS.manual_retry_ms > at)) {
           return reply(old, at, null, manualRetry
@@ -655,6 +638,19 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
       if (await append(saved, ledger, at)) {claim = ledger.run; break;}
     }
     if (!claim) throw new BackgroundMonitoringError('BACKGROUND_CONFLICT');
+    let historyOperation = null, giftTrace = null;
+    async function giftCall(operation, input) {
+      giftTrace = {operation, stage: 'unknown', phase: 'entry', provider: 'none'};
+      const result = await gifts[operation](input, context(claim), giftTrace);
+      giftTrace.phase = 'checkpoint';
+      return result;
+    }
+    const checkpointGift = (result, at = null) => giftReply({claim, result, at, saveGift, now, reply, giftTrace});
+    const checkpointHistory = (result, at = null) => {
+      const operation = historyOperation;
+      historyOperation = 'checkpoint';
+      return historyReply({claim, operation, result, at, saveHistory, now, reply});
+    };
     try {
       const enabled = await gate(claim);
       if (enabled.stop) return reply(await finish(claim, 'paused', enabled.stop), await now());
@@ -680,7 +676,7 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
           return reply(await finish(claim, 'blocked', 'collection_running'), at);
         }
         if (active?.session_id === claim.session_id) {
-          result = await gifts.status({session_id: claim.session_id}, context(claim));
+          result = await giftCall('status', {session_id: claim.session_id});
         } else if (active?.state === 'running' || (active?.inflight?.until ?? 0) > at) {
           if (!millis(active.deadline) || active.deadline > at || (active.inflight?.until ?? 0) > at) {
             const row = await release(claim, ledger => {ledger.reason = 'gift_update_running'; ledger.run.next_action_at = at + 15000;});
@@ -690,33 +686,31 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
         if (!result) {
           const prepared = await intent(claim, 'gift_start');
           if (prepared.stopped) return reply(prepared.stopped, await now());
-          claim = prepared.run; result = await gifts.start({session_id: claim.session_id, automatic: false}, context(claim));
+          claim = prepared.run; result = await giftCall('start', {session_id: claim.session_id, automatic: false});
         }
-        const row = await saveGift(claim, result); return reply(row, await now(), null, row.run.next_action_at || null);
+        return await checkpointGift(result);
       }
       if (claim.stage === 'gift_poll') {
         const active = (await repository.read()).state.gift_refresh?.run;
         if (active?.id !== claim.gift_run_id || active.session_id !== claim.session_id) {
           return reply(await finish(claim, 'blocked', 'gift_refresh_changed'), await now());
         }
-        result = await gifts.status({session_id: claim.session_id}, context(claim));
+        result = await giftCall('status', {session_id: claim.session_id});
         const gift = giftResult(result, claim), at = await now();
         if (gift.state === 'partial' && giftResumeFits(claim, at)
           && resumableGift((await repository.read()).state, claim, gift, at)) {
           const prepared = await intent(claim, 'gift_resume');
           if (prepared.stopped) return reply(prepared.stopped, await now());
           claim = prepared.run;
-          const row = await saveGift(claim, await gifts.resume({run_id: claim.gift_run_id, session_id: claim.session_id}, context(claim)));
-          return reply(row, await now(), null, row.run.next_action_at || null);
+          return await checkpointGift(await giftCall('resume', {run_id: claim.gift_run_id, session_id: claim.session_id}));
         }
         if (gift.state !== 'running' || waitAt(result.next_allowed_at, at) > at) {
-          const row = await saveGift(claim, result); return reply(row, at, row.run.next_action_at > at ? 'waiting' : null, row.run.next_action_at || null);
+          return await checkpointGift(result, at);
         }
         const prepared = await intent(claim, 'gift_step');
         if (prepared.stopped) return reply(prepared.stopped, await now());
         claim = prepared.run;
-        const row = await saveGift(claim, await gifts.step({run_id: claim.gift_run_id, session_id: claim.session_id}, context(claim)));
-        return reply(row, await now(), null, row.run.next_action_at || null);
+        return await checkpointGift(await giftCall('step', {run_id: claim.gift_run_id, session_id: claim.session_id}));
       }
       if (claim.stage === 'history_start') {
         const saved = await repository.read(), at = await now();
@@ -735,31 +729,32 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
           && prior.collection_window?.timeframe === enabled.history_timeframe
           && prior.background_history?.version===1
           && canonical(prior.background_history.targets)===canonical([...claim.targets].sort())) {
-          // This ID comes only from this same scope's acknowledged worker run.
-          // Persist ownership before Resume; never infer ownership from a job's
-          // matching parameters, latest position or creation timestamp.
+          // Resume only a previously acknowledged ID. Expiry never confers ownership.
           const row = await release(claim, ledger => {
             ledger.run.history_job_id = prior.id; ledger.run.stage = 'history_poll'; ledger.run.next_action_at = at;
           });
           return reply(row, at, null, at);
         }
-        const prepared = await intent(claim, 'history_start');
+        const prepared = await intent(claim, 'history_start',history.expiredAutomatic?.(saved.state,claim,at)===true?prior.id:null);
         if (prepared.stopped) return reply(prepared.stopped, await now());
         claim = prepared.run;
+        historyOperation = 'start';
         result = await history.start({kind: 'rental_prices', timeframe: enabled.history_timeframe, force_refresh: true}, context(claim));
-        const row = await saveHistory(claim, result); return reply(row, await now(), null, row.run.next_action_at || null);
+        return await checkpointHistory(result);
       }
       if (claim.stage === 'history_poll') {
         const saved = await repository.read();
         if (saved.state.job?.id !== claim.history_job_id) return reply(await finish(claim, 'blocked', 'history_changed'), await now());
+        historyOperation = 'status';
         const status = await history.status(context(claim));
         result = {job: status?.jobs?.find(job => job.id === claim.history_job_id)};
         const job = jobResult(result, claim), at = await now();
         if (job.state === 'complete' || job.state === 'failed' || job.stop_requested
           || saved.state.job.reason === 'daily_limit' && !historyDailyAvailable(job, at)
           || waitAt(job.progress?.next_allowed_at, at) > at) {
-          const row = await saveHistory(claim, result); return reply(row, at, row.run.next_action_at > at ? 'waiting' : null, row.run.next_action_at || null);
+          return await checkpointHistory(result, at);
         }
+        historyOperation = null;
         if (segmentSteps(claim) >= BACKGROUND_MONITORING_LIMITS.history_steps) {
           if (continuation(claim)) return reply(await yieldRun(claim), at);
           const row = await release(claim, ledger => {ledger.reason = 'history_limit'; ledger.run.stage = afterHistory(); ledger.run.next_action_at = at;});
@@ -782,8 +777,9 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
         const prepared = await intent(claim, resume ? 'history_resume' : 'history_step');
         if (prepared.stopped) return reply(prepared.stopped, await now());
         claim = prepared.run;
+        historyOperation = resume ? 'resume' : 'step';
         result = await history[resume ? 'resume' : 'step']({job_id: claim.history_job_id}, context(claim));
-        const row = await saveHistory(claim, result); return reply(row, await now(), null, row.run.next_action_at || null);
+        return await checkpointHistory(result);
       }
       // A pre-upgrade checkpoint can already be at evaluation. Move it through
       // the new stage once; a saved outcome prevents re-running this work.
@@ -822,7 +818,7 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
             // Independent analytics availability must not fail an otherwise
             // complete gift/rule check. Authorization and cancellation fences
             // always escape this optional-stage handler.
-            if (error?.code === 'BACKGROUND_LEASE_LOST' || error?.code === 'BACKGROUND_PAUSED'
+            if (contention(error) || error?.code === 'BACKGROUND_LEASE_LOST' || error?.code === 'BACKGROUND_PAUSED'
               || error?.code === 'BACKGROUND_RULES_CHANGED'
               || /(?:SCOPE|WALLET|CREDENTIAL|ACCOUNT)_CHANGED|BACKGROUND_SCOPE/.test(error?.code ?? '')) throw error;
             outcome = {state: 'unavailable', reason: 'refresh_failed'};
@@ -843,6 +839,12 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
         claim = prepared.run;
         const evaluationStarted = await now();
         result = await rules.evaluate(context(claim));
+        if (result?.rule_evaluation_deferred === true) {
+          if (result.wallet !== claim.scope.wallet || Object.keys(result).length !== 2)
+            throw new BackgroundMonitoringError('BACKGROUND_RULES_INVALID');
+          const row = await finish(claim, 'partial', 'rule_refresh_required');
+          return {...reply(row, await now()), runner_acknowledged: true};
+        }
         if (result?.rule_evaluation_pending === true && result.wallet === claim.scope.wallet) {
           // Space rule starts across runners. Slow work already counts toward the interval.
           const row = await release(claim, (ledger, at) => {
@@ -866,10 +868,19 @@ export function createBackgroundMonitoringWorker({repository, clock, captureScop
       const rulesChanged = error?.code === 'BACKGROUND_RULES_CHANGED';
       const uncertainStart = claim.intent === 'history_start' && claim.history_job_id === null;
       try {
+        if (contention(error)) {
+          const wait = await retryStorage({claim,error,giftTrace,runner_id,now,update,reply,continuation,cycleDeadline,markPending,BACKGROUND_MONITORING_LIMITS});
+          if (wait) return wait;
+        }
         const row = await finish(claim, paused || rulesChanged ? 'paused' : scopeChanged || uncertainStart ? 'blocked' : 'failed',
           paused ? 'monitoring_paused' : rulesChanged ? 'rules_changed' : scopeChanged ? 'scope_changed'
             : uncertainStart ? 'history_start_uncertain' : 'request_failed', {checkScope: !scopeChanged});
-        return reply(row, await now());
+        const response = reply(row, await now());
+        if (historyOperation && !paused && !rulesChanged && !scopeChanged)
+          response.history_failure = historyFailure(historyOperation, error);
+        if (giftTrace && !paused && !rulesChanged && !scopeChanged)
+          response.gift_failure = giftFailure(giftTrace, error);
+        return response;
       } catch (failure) {
         if (failure?.code === 'BACKGROUND_LEASE_LOST') return status();
         throw failure;

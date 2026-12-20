@@ -1141,7 +1141,7 @@ test('actual worker sources fit the administrative closure without reading local
   Object.assign(modules,{'lib/private-config':'export const ownerTelegramId=42;export const marketappToken="synthetic";',
     'lib/private-refresh-key':'export const marketappRefreshKey="synthetic";','lib/public-release-config':'export const publicReleaseConfig={enabled:false};'});
   const source=loadMonitoringSources(),bundle=adminModuleSources(modules,{'lib/background-monitoring':source.coreSource,
-    'lib/preparation-evidence':source.evidenceSource},MONITORING_ENDPOINT,source.entrypointSource);
+    'lib/history-monitoring':source.historySource,'lib/preparation-evidence':source.evidenceSource},MONITORING_ENDPOINT,source.entrypointSource);
   assert.ok(Object.keys(bundle).length<=100);assert.equal(bundle['lib/private-config'],modules['lib/private-config']);assert.ok(bundle[MONITORING_ENDPOINT]);
 });
 
@@ -1501,4 +1501,32 @@ test('new job flags reach the real HTTP client and mixed-operation requests are 
   const count=requests.length;for(const extra of [{retry:false},{status_only:true},{prewarm_only:true},{cursor:'x'},{preparation_confirm_only:true}])
     assert.throws(()=>api.runFunction({}, {runner_id:runner,preparation_tick_only:true,...extra}),error=>error.reason==='invalid_request');
   assert.equal(requests.length,count);
+});
+
+test('the runner emits only bounded history diagnostics and never replays failed operations',async()=>{
+  const history_failure={operation:'step',code:'database_full'};
+  const f=fixture([{state:'failed',history_failure,private:token}]);
+  const result=await f.run();
+  assert.deepEqual(result,{state:'failed',history_failure});assert.equal(monitoringExitCode(result),1);
+  assert.equal(f.calls.filter(x=>x.operation==='run').length,1);
+  assert.ok(f.output.some(x=>x.history_failure?.code==='database_full'));
+  assert.ok(!JSON.stringify(f.output).includes(token));
+  for(const bad of [null,{...history_failure,code:token},{...history_failure,operation:token},{...history_failure,secret:token}])
+    assert.throws(()=>monitoringSummary({state:'failed',history_failure:bad}),MonitoringAdminError);
+  assert.throws(()=>monitoringSummary({state:'complete',history_failure}),MonitoringAdminError);
+});
+
+test('gift diagnostics survive failed ticks without raw details or replay',async()=>{
+  const gift_failure={operation:'step',stage:'after',phase:'append',provider:'ok',code:'database_full'};
+  const f=fixture([{state:'failed',gift_failure,private:token}]);
+  const result=await f.run();
+  assert.deepEqual(result,{state:'failed',gift_failure});assert.equal(monitoringExitCode(result),1);
+  assert.equal(f.calls.filter(x=>x.operation==='run').length,1);
+  assert.ok(f.output.some(x=>x.gift_failure?.phase==='append'));
+  assert.ok(!JSON.stringify(f.output).includes(token));
+  for(const key of [...Object.keys(gift_failure),'secret'])
+    assert.throws(()=>monitoringSummary({state:'failed',gift_failure:{...gift_failure,[key]:token}}),MonitoringAdminError);
+  assert.throws(()=>monitoringSummary({state:'complete',gift_failure}),MonitoringAdminError);
+  assert.throws(()=>monitoringSummary({state:'failed',gift_failure,history_failure:{operation:'step',code:'database_full'}}),MonitoringAdminError);
+  assert.equal(monitoringSummary({state:'running',gift_failure:{...gift_failure,code:'job_failed'}}).gift_failure.code,'job_failed');
 });
